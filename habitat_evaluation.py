@@ -25,6 +25,7 @@ Author: Zager-Zhang
 
 # Standard library imports
 import argparse
+import csv
 import gzip
 import json
 import os
@@ -62,7 +63,6 @@ from habitat.utils.visualizations.utils import (
 from plan_env.msg import MultipleMasksWithConfidence
 
 # Local project imports
-from basic_utils.failure_check.count_files import count_files_in_directory
 from basic_utils.failure_check.failure_check import check_failure, is_on_same_floor
 from basic_utils.object_point_cloud_utils.object_point_cloud import (
     get_object_point_cloud,
@@ -99,6 +99,116 @@ def publish_float32_array(publisher, data_list):
     msg = Float32MultiArray()
     msg.data = data_list
     publisher.publish(msg)
+
+
+def load_result_counts(metrics_file_path):
+    """Load per-result counts from previous episode metrics file."""
+    result_counts = {result_type: 0 for result_type in RESULT_TYPES}
+    if not os.path.exists(metrics_file_path):
+        return result_counts
+
+    with open(metrics_file_path, "r", encoding="utf-8") as csv_file:
+        reader = csv.DictReader(csv_file)
+        for row in reader:
+            result_text = row.get("result_text", "")
+            if result_text in result_counts:
+                result_counts[result_text] += 1
+
+    return result_counts
+
+
+def append_episode_metrics(
+    metrics_file_path,
+    scene_id,
+    episode_id,
+    label,
+    result_text,
+    success,
+    spl,
+    soft_spl,
+    distance_to_goal,
+    distance_to_goal_reward,
+    pass_object,
+    near_object,
+    count_steps,
+    max_episode_steps,
+    time_spend,
+):
+    """Append full per-episode metrics to CSV."""
+    fieldnames = [
+        "scene_id",
+        "episode_id",
+        "label",
+        "result_text",
+        "success",
+        "spl",
+        "soft_spl",
+        "distance_to_goal",
+        "distance_to_goal_reward",
+        "pass_object",
+        "near_object",
+        "count_steps",
+        "max_episode_steps",
+        "time_spend_sec",
+    ]
+    file_exists = os.path.exists(metrics_file_path)
+
+    with open(metrics_file_path, "a", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(
+            {
+                "scene_id": scene_id,
+                "episode_id": episode_id,
+                "label": label,
+                "result_text": result_text,
+                "success": int(success),
+                "spl": spl,
+                "soft_spl": soft_spl,
+                "distance_to_goal": distance_to_goal,
+                "distance_to_goal_reward": distance_to_goal_reward,
+                "pass_object": int(pass_object),
+                "near_object": int(near_object),
+                "count_steps": int(count_steps),
+                "max_episode_steps": int(max_episode_steps),
+                "time_spend_sec": time_spend,
+            }
+        )
+
+
+def resolve_scene_asset_path(scene_id):
+    """Resolve Habitat scene_id to a local filesystem path."""
+    if scene_id.startswith("./"):
+        return scene_id[2:]
+    return scene_id
+
+
+def append_missing_scene_episode(
+    file_path, scene_id, episode_id, label, scene_path, reason
+):
+    """Append skipped episode info caused by missing scene assets."""
+    fieldnames = [
+        "scene_id",
+        "episode_id",
+        "label",
+        "scene_path",
+        "reason",
+    ]
+    file_exists = os.path.exists(file_path)
+    with open(file_path, "a", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(
+            {
+                "scene_id": scene_id,
+                "episode_id": episode_id,
+                "label": label,
+                "scene_path": scene_path,
+                "reason": reason,
+            }
+        )
 
 
 def signal_handler(sig, frame):
@@ -207,6 +317,8 @@ def main(cfg: DictConfig) -> None:
     # Create directories if they don't exist
     os.makedirs(os.path.dirname(llm_answer_path), exist_ok=True)
     os.makedirs(video_output_path, exist_ok=True)
+    episode_metrics_path = os.path.join(video_output_path, "episode_metrics.csv")
+    missing_scene_path = os.path.join(video_output_path, "missing_scene_episodes.csv")
 
     # Add top_down_map and collisions visualization
     with habitat.config.read_write(cfg):
@@ -248,6 +360,14 @@ def main(cfg: DictConfig) -> None:
 
     if num_total >= number_of_episodes:
         raise ValueError("Already finished all episodes.")
+
+    result_counts = (
+        load_result_counts(episode_metrics_path)
+        if not flag_once
+        else {result_type: 0 for result_type in RESULT_TYPES}
+    )
+    for i, result_type in enumerate(RESULT_TYPES):
+        result_list[i] = result_counts.get(result_type, 0)
 
     pbar = tqdm.tqdm(total=env.number_of_episodes)
 
@@ -291,11 +411,134 @@ def main(cfg: DictConfig) -> None:
         pass_object = 0.0
         near_object = 0.0
         global_action = None
+        force_stop_next_step = False
         cld_with_score_msg = MultipleMasksWithConfidence()
         count_steps = 0
 
         camera_pitch = 0.0
-        observations = env.reset()
+        try:
+            observations = env.reset()
+        except Exception as reset_error:
+            episode = env.current_episode
+            scene_id = getattr(episode, "scene_id", "unknown_scene")
+            episode_id = getattr(episode, "episode_id", -1)
+            label = getattr(episode, "object_category", "unknown_object")
+            scene_path = resolve_scene_asset_path(scene_id)
+
+            is_missing_scene_asset = not os.path.exists(scene_path)
+            if not is_missing_scene_asset:
+                raise
+
+            print(
+                f"[Skip Missing Scene] scene_id={scene_id}, episode_id={episode_id}, "
+                f"label={label}, scene_path={scene_path}, error={reset_error}"
+            )
+            append_missing_scene_episode(
+                missing_scene_path,
+                scene_id,
+                episode_id,
+                label,
+                scene_path,
+                "scene_asset_missing",
+            )
+
+            result_text = "missing_scene_asset"
+            spl = 0.0
+            soft_spl = 0.0
+            distance_to_goal = 0.0
+            distance_to_goal_reward = 0.0
+            success = 0
+            pass_object = 0
+            near_object = 0
+            count_steps = 0
+
+            num_total += 1
+            time_spend = time.time() - start_time + last_time
+
+            append_episode_metrics(
+                episode_metrics_path,
+                scene_id,
+                episode_id,
+                label,
+                result_text,
+                success,
+                spl,
+                soft_spl,
+                distance_to_goal,
+                distance_to_goal_reward,
+                pass_object,
+                near_object,
+                count_steps,
+                max_episode_steps,
+                time_spend,
+            )
+
+            table1 = PrettyTable(["Metric", "Average"])
+            table1.add_row(["Average Success", f"{num_success/num_total * 100:.2f}%"])
+            table1.add_row(["Average SPL", f"{spl_all/num_total * 100:.2f}%"])
+            table1.add_row(["Average Soft SPL", f"{soft_spl_all/num_total * 100:.2f}%"])
+            table1.add_row(
+                ["Average Distance to Goal", f"{distance_to_goal_all/num_total:.4f}"]
+            )
+            table1.add_row(
+                [
+                    "Average Distance to Goal Reward",
+                    f"{distance_to_goal_reward_all/num_total:.4f}",
+                ]
+            )
+            table2 = PrettyTable(["Metric", "Total"])
+            table2.add_row(["Total Success", f"{num_success}"])
+            table2.add_row(["Total SPL", f"{spl_all:.2f}"])
+            table2.add_row(["Total Soft SPL", f"{soft_spl_all:.2f}"])
+            table2.add_row(["Total Distance to Goal", f"{distance_to_goal_all:.4f}"])
+            table2.add_row(
+                ["Total Distance to Goal Reward", f"{distance_to_goal_reward_all:.4f}"]
+            )
+
+            write_record(
+                scene_id,
+                episode_id,
+                table1,
+                result_text,
+                label,
+                num_total,
+                time_spend,
+                record_file_path,
+            )
+            write_record(
+                scene_id,
+                episode_id,
+                table2,
+                result_text,
+                label,
+                num_total,
+                time_spend,
+                continue_path,
+            )
+
+            for i in range(len(RESULT_TYPES)):
+                result_type = RESULT_TYPES[i]
+                result_list[i] = result_counts.get(result_type, 0)
+            record_data = [
+                num_success / num_total * 100,
+                spl_all / num_total * 100,
+                soft_spl_all / num_total * 100,
+                distance_to_goal_all / num_total,
+            ]
+            record_data.extend(result_list)
+            publish_float32_array(record_pub, record_data)
+
+            publish_int32(state_pub, HABITAT_STATE.EPISODE_FINISH)
+            print(f"Episode {num_total} skipped due to missing scene asset.")
+
+            if flag_once:
+                break
+
+            pbar.update()
+            env.current_episode = next(env.episode_iterator)
+            rospy.sleep(0.1)
+            continue
+
         observations["camera_pitch"] = camera_pitch
         msg_observations = deepcopy(observations)
         del observations["camera_pitch"]
@@ -354,6 +597,9 @@ def main(cfg: DictConfig) -> None:
 
             # Parse action from decision system
             action = None
+            if force_stop_next_step:
+                global_action = ACTION.STOP
+                force_stop_next_step = False
             if global_action is not None:
                 if count_steps == max_episode_steps - 1:
                     global_action = ACTION.STOP
@@ -428,6 +674,8 @@ def main(cfg: DictConfig) -> None:
             distance_to_goal = info["distance_to_goal"]
             if distance_to_goal <= success_distance and pass_object == 0:
                 pass_object = 1
+            if distance_to_goal <= success_distance:
+                force_stop_next_step = True
 
             # Notify ROS system that action execution is complete
             publish_int32(state_pub, HABITAT_STATE.ACTION_FINISH)
@@ -463,6 +711,9 @@ def main(cfg: DictConfig) -> None:
                 near_object,
             )
 
+        if result_text in result_counts:
+            result_counts[result_text] += 1
+
         # Update cumulative statistics
         num_total += 1
         spl_all += spl
@@ -496,6 +747,12 @@ def main(cfg: DictConfig) -> None:
         table1.add_row(
             ["Average Distance to Goal", f"{distance_to_goal_all/num_total:.4f}"]
         )
+        table1.add_row(
+            [
+                "Average Distance to Goal Reward",
+                f"{distance_to_goal_reward_all/num_total:.4f}",
+            ]
+        )
         print(table1)
         print(f"Episode {num_total} data written to {record_file_path}")
         print(f"Result: {result_text}")
@@ -506,9 +763,28 @@ def main(cfg: DictConfig) -> None:
         table2.add_row(["Total SPL", f"{spl_all:.2f}"])
         table2.add_row(["Total Soft SPL", f"{soft_spl_all:.2f}"])
         table2.add_row(["Total Distance to Goal", f"{distance_to_goal_all:.4f}"])
+        table2.add_row(
+            ["Total Distance to Goal Reward", f"{distance_to_goal_reward_all:.4f}"]
+        )
 
-        if flag_once:
-            break
+        # Persist full per-episode metrics
+        append_episode_metrics(
+            episode_metrics_path,
+            scene_id,
+            episode_id,
+            label,
+            result_text,
+            success,
+            spl,
+            soft_spl,
+            distance_to_goal,
+            distance_to_goal_reward,
+            pass_object,
+            near_object,
+            count_steps,
+            max_episode_steps,
+            time_spend,
+        )
 
         # Write results to record file
         write_record(
@@ -534,12 +810,10 @@ def main(cfg: DictConfig) -> None:
             continue_path,
         )
 
-        # Count files in each result category folder
+        # Update result counters for each failure/success category
         for i in range(len(RESULT_TYPES)):
-            folder = RESULT_TYPES[i]  # Get current category (folder name)
-            folder_path = os.path.join(video_output_path, folder)  # Build folder path
-            file_count = count_files_in_directory(folder_path)  # Count files in folder
-            result_list[i] = file_count
+            result_type = RESULT_TYPES[i]
+            result_list[i] = result_counts.get(result_type, 0)
 
         # Publish comprehensive record data
         record_data = [
@@ -550,6 +824,9 @@ def main(cfg: DictConfig) -> None:
         ]
         record_data.extend(result_list)
         publish_float32_array(record_pub, record_data)
+
+        if flag_once:
+            break
 
         pbar.update()
         env.current_episode = next(env.episode_iterator)

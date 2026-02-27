@@ -1,0 +1,470 @@
+\section{Method}
+\label{sec:method}
+
+The action consistency gap identified in Section~\ref{sec:intro} can be
+understood as a failure of \emph{sequential decision-making under perceptual
+uncertainty}: the agent receives a stream of noisy observations but has
+neither a mechanism to integrate them into a coherent belief about candidate
+targets, nor a policy structure that commits to acting on that belief.
+We address both deficiencies with the \textbf{Finite-State Executive} (FSE),
+a training-free decision layer interposed between the perception pipeline and
+the low-level planner.
+FSE rests on three interlocking pillars:
+\begin{enumerate}[leftmargin=*,topsep=2pt,itemsep=0pt]
+  \item An \emph{evidence memory} that performs sequential belief maintenance
+        over candidate targets, accumulating both positive and negative
+        observations (Section~\ref{sec:memory}).
+  \item A \emph{finite-state machine} that decomposes the episode into phases
+        with formally specified transition guards, ensuring the agent cannot
+        revert from pursuit to exploration without satisfying an explicit exit
+        criterion (Section~\ref{sec:fsm}).
+  \item \emph{Commitment and stability controls} that provide bounded
+        guarantees on subgoal persistence and translational progress
+        (Section~\ref{sec:stability}).
+\end{enumerate}
+We first formalise the problem, then develop each pillar in turn, and
+conclude the section by stating three structural properties of the resulting
+framework.
+
+% ------------------------------------------------------------------
+\subsection{Problem Formulation}
+\label{sec:setting}
+
+We adopt the standard ObjectNav formulation~\citep{batra2020objectnav}.
+An episode begins with the agent at a random pose in an unseen environment,
+given a target category $g$.
+At every step $t$ the agent observes an RGB-D pair
+$o_t = (\mathbf{I}_t, \mathbf{D}_t)$ and its pose
+$\mathbf{x}_t = (p_t, \theta_t) \in \mathbb{R}^2 \times [0, 2\pi)$, and
+outputs a discrete action
+$a_t \in \mathcal{A} = \{\textsc{Forward},\textsc{Left},\textsc{Right},
+\textsc{Stop}\}$.
+The episode succeeds if the agent issues \textsc{Stop} within $d_{\text{suc}}$
+metres of any instance of $g$ within the step budget $T$.
+
+We model the navigation problem as a partially observable sequential
+decision process.
+Let $\mathcal{C}_t = \{c_1, \ldots, c_{N_t}\}$ denote the set of object
+candidates maintained by FSE at step $t$.
+Each candidate carries a \emph{belief state}
+$b_i^{(t)} = (\hat{c}_i, n_i, v_i, f_i)$ that summarises all evidence
+accumulated about it.
+The executive's task is to select, at every step, a single subgoal
+$\mathbf{s}_t$ that maximises the probability of reaching a true target
+within the remaining budget, given the current beliefs
+$\{b_i^{(t)}\}$ and the exploration state.
+
+We assume access to a fixed set of pretrained perception modules---object
+detection, segmentation, and image--text matching (ITM)---and a map module
+that maintains an occupancy grid and a frontier set $\mathcal{F}_t$.
+None of these modules are modified by FSE.
+
+% ------------------------------------------------------------------
+\subsection{Architecture Overview}
+\label{sec:overview}
+
+\begin{figure}[t]
+  \centering
+  \fbox{\parbox[c][5cm][c]{0.95\linewidth}{\centering\textit{System overview figure (placeholder)}}}
+  \caption{%
+    \textbf{System architecture.}
+    Pretrained VLM modules produce semantic evidence at each step.
+    FSE maintains belief states over candidate targets and exploration
+    history, and selects a single committed subgoal via its finite-state
+    machine.
+    The low-level planner (FLAM) converts the subgoal into a collision-free
+    action.
+    Only FSE may change the active subgoal.
+  }
+  \label{fig:overview}
+\end{figure}
+
+Figure~\ref{fig:overview} illustrates the architecture.
+Perception modules process $o_t$ and output a detection set $\mathcal{D}_t$
+with confidence scores, segmentation masks, and 3D point clouds.
+FSE consumes these outputs, updates its belief states
+(Section~\ref{sec:memory}), evaluates its state-machine guards
+(Section~\ref{sec:fsm}), and emits exactly one subgoal $\mathbf{s}_t$.
+The low-level planner converts $\mathbf{s}_t$ into a primitive action $a_t$.
+
+The design enforces a strict \emph{single-writer invariant}: only FSE may
+change the active subgoal.
+Perception produces evidence but does not issue commands; the planner executes
+the current subgoal but cannot override it.
+This invariant is the architectural precondition for action consistency:
+because the subgoal can change only when the state machine explicitly permits
+it, noisy per-step detections cannot cause thrashing.
+
+% ------------------------------------------------------------------
+\subsection{Sequential Belief Maintenance}
+\label{sec:memory}
+
+The first pillar of FSE is a \emph{belief maintenance} module that integrates
+observations across the full episode.
+Existing systems score each detection independently and discard the result at
+the next step; FSE instead maintains a persistent belief over every candidate
+target, allowing it to distinguish a candidate confirmed by ten observations
+from one glimpsed once, and to recognise that a location thoroughly inspected
+without a detection is unlikely to contain the target.
+
+\subsubsection{Object Memory and Belief Update}
+\label{sec:obj_mem}
+
+Every detection the agent encounters is registered as an object candidate
+$c_i$, characterised by its 2D map position $p_i \in \mathbb{R}^2$ and a
+belief state $b_i^{(t)} = (\hat{c}_i, n_i, v_i, f_i)$, where $\hat{c}_i$
+is accumulated confidence, $n_i$ is accumulated negative evidence, $v_i$
+indicates close-range visitation, and $f_i$ indicates permanent failure.
+A new detection within merge radius $r_m$ of an existing candidate is
+associated with that candidate; otherwise a new candidate is created.
+
+The belief state evolves via two complementary update rules that run at every
+step.
+
+\noindent\textbf{Positive update (evidence accumulation).}\quad
+When a detection at step $t$ is associated with candidate $c_i$, confidence
+is reinforced:
+\begin{equation}
+  \hat{c}_i^{(t)} = \min\!\bigl(\hat{c}_i^{(t-1)} + \alpha,\; 1\bigr),
+  \label{eq:pos_update}
+\end{equation}
+where $\alpha > 0$ is the evidence accumulation rate.
+The saturation at $1$ prevents unbounded growth and ensures that the
+confidence remains a normalised quantity.
+This rule implements a form of \emph{count-based evidence}: each independent
+sighting of the same object raises belief proportionally, so that
+candidates observed repeatedly from different viewpoints accumulate stronger
+support than those seen only once.
+
+\noindent\textbf{Negative update (evidence of absence).}\quad
+When the agent is within the negative-evidence radius $r_n$ of candidate
+$c_i$, its camera frustum covers the expected target location, and the
+detector produces no detection at that location, we apply:
+\begin{equation}
+  n_i^{(t)} = n_i^{(t-1)} + \gamma, \qquad
+  \hat{c}_i^{(t)} = \hat{c}_i^{(t-1)} \cdot \delta,
+  \label{eq:neg_update}
+\end{equation}
+where $\gamma > 0$ is the negative-evidence increment and
+$\delta \in (0,1)$ is a confidence decay factor.
+The design is intentionally asymmetric: negative evidence enters both
+additively (via $\gamma$, which accumulates indefinitely and provides a
+lasting penalty in the priority score) and multiplicatively (via $\delta$,
+which directly shrinks confidence).
+The rationale is that a single missed detection is weak evidence---the
+detector may have failed---but \emph{repeated} missed detections at close
+range are strong evidence that the candidate is spurious.
+The additive--multiplicative combination ensures that both the speed and the
+finality of disconfirmation scale with the number of negative observations.
+
+\noindent\textbf{Unified priority score.}\quad
+To translate the per-candidate belief states into a global ranking, FSE
+computes a priority score:
+\begin{equation}
+  \pi_i^{(t)} = \hat{c}_i^{(t)}
+    \;-\; \lambda_n\, n_i^{(t)}
+    \;-\; \lambda_r\, \rho(p_i, t),
+  \label{eq:priority}
+\end{equation}
+where $\lambda_n, \lambda_r > 0$ are weighting coefficients and
+$\rho(p, t)$ is a time-decaying \emph{revisit penalty}:
+\begin{equation}
+  \rho(p, t) = k \,\exp\!\Bigl(
+    -\frac{t - t_{\text{last}}(p)}{\tau}\Bigr).
+  \label{eq:revisit}
+\end{equation}
+Here $t_{\text{last}}(p)$ denotes the most recent time the agent visited the
+neighbourhood of $p$, $k$ controls the penalty magnitude, and $\tau$ is the
+decay time constant.
+The three terms in Eq.~\eqref{eq:priority} encode three complementary
+signals: accumulated positive evidence (``how often has this candidate been
+confirmed?''), accumulated negative evidence (``how often has it been
+refuted?''), and spatial recency (``how recently was this area inspected?'').
+Candidates with $f_i = 1$ are excluded from ranking permanently.
+
+The priority score provides a principled basis for all downstream decisions:
+the state machine selects the highest-priority candidate when entering
+pursuit, and \textsc{Failover} uses it to determine the next-best
+alternative after a rejection.
+
+\subsubsection{Exploration Memory}
+\label{sec:exp_mem}
+
+While the object memory provides a \emph{target-centric} view, navigation
+also requires a \emph{space-centric} view of where the agent has been.
+The exploration memory maintains three structures:
+(i)~a visited-cell map $\mathcal{V}$ recording last-visit times, which feeds
+the revisit penalty $\rho(p,t)$ and prevents redundant re-exploration;
+(ii)~a failed-subgoal set $\mathcal{F}_{\text{fail}}$ that stores positions
+of unreachable goals and is used to penalise nearby frontiers; and
+(iii)~a spin accumulator $\psi$ and translation accumulator $\phi$ that
+track the agent's rotational and translational displacement for the anti-spin
+mechanism (Section~\ref{sec:stability}).
+
+The object and exploration memories together give FSE a temporally extended
+view of both \emph{what has been seen} and \emph{where the agent has been},
+enabling decisions that are impossible under a memoryless per-step regime.
+
+% ------------------------------------------------------------------
+\subsection{Finite-State Executive}
+\label{sec:fsm}
+
+\begin{figure}[t]
+  \centering
+  \fbox{\parbox[c][4.8cm][c]{0.82\linewidth}{\centering\textit{FSE state diagram (placeholder)}}}
+  \caption{%
+    \textbf{FSE state-transition diagram.}
+    Navigation progresses through six phases with formally defined
+    transition guards.
+    Solid arrows denote the primary progression; dashed arrows denote
+    recovery paths through \textsc{Failover}.
+    Each guard is a predicate over the belief states and the exploration
+    memory.
+  }
+  \label{fig:fsm}
+\end{figure}
+
+Belief maintenance alone does not resolve the consistency problem: the agent
+must also be \emph{constrained} in when it may act on changing beliefs.
+A system that re-ranks candidates at every step will still thrash if it is
+free to switch subgoals at any time.
+FSE therefore imposes a structured policy by organising the episode into
+six phases (Figure~\ref{fig:fsm}), each with formally defined
+\emph{transition guards}---Boolean predicates over the belief states and
+exploration memory that must evaluate to true before the agent may advance.
+We denote the current state as $q \in \mathcal{Q} = \{\textsc{Se},
+\textsc{Su}, \textsc{Ap}, \textsc{Ve}, \textsc{Fa}, \textsc{Sc}\}$ and
+define the transition function $\delta : \mathcal{Q} \times 2^{\text{guards}}
+\to \mathcal{Q}$ below.
+
+\paragraph{\textsc{Search} ($q = \textsc{Se}$): information-driven exploration.}
+The agent selects the highest-scoring reachable frontier
+$f^* \in \mathcal{F}_t$, where frontier scores integrate three signals:
+\begin{equation}
+  \text{score}(f) = \text{InfoGain}(f)
+    - \lambda_r\,\rho(f, t)
+    - \lambda_f\,\text{FailPenalty}(f),
+  \label{eq:frontier}
+\end{equation}
+with $\text{InfoGain}(f)$ measuring the expected unknown area revealed,
+$\rho(f,t)$ discouraging revisits (Eq.~\eqref{eq:revisit}), and
+$\text{FailPenalty}(f)$ down-weighting frontiers near previously unreachable
+subgoals from $\mathcal{F}_{\text{fail}}$.
+This formulation differs from prior frontier-based systems in that the
+revisit and failure terms draw on the full exploration history rather than
+being recomputed from scratch.
+The anti-spin constraint (Section~\ref{sec:stability}) is also active in
+this state.
+
+\emph{Transition guard:} $\exists\, d \in \mathcal{D}_t$ with
+$\text{conf}(d) \ge \tau_d$.
+When fired, the agent transitions to \textsc{Suspect}.
+
+\paragraph{\textsc{Suspect} ($q = \textsc{Su}$): bounded-cost verification.}
+A single detection with moderate confidence could be a true positive or a
+false alarm.
+Rather than committing immediately---which would waste the remaining
+budget on a spurious lead---FSE grants the agent a bounded verification
+window of $T_s$ seconds.
+During this window the agent navigates to a viewpoint near the top-ranked
+candidate and re-observes.
+
+\emph{Transition guards:}
+(a)~\emph{Confirm}: repeated detections push $\hat{c}_i \ge \tau_c$ via
+Eq.~\eqref{eq:pos_update} $\Rightarrow$ transition to \textsc{Approach}.
+(b)~\emph{Timeout}: $t - t_{\text{enter}} > T_s$ without confirmation;
+confidence decays by $\delta$ $\Rightarrow$ return to \textsc{Search}.
+This design provides a formal bound on false-alarm cost: the agent invests
+at most $T_s$ seconds before resuming exploration.
+
+\paragraph{\textsc{Approach} ($q = \textsc{Ap}$): committed pursuit with
+formal guarantees.}
+Once a candidate passes confirmation, the agent locks onto the
+highest-priority unfailed candidate $c^*$ and navigates toward a reachable
+point within the approach radius $r_a$ of $p_{c^*}$.
+Frontier exploration is \emph{suspended}: the only permissible subgoal is
+the committed candidate.
+This hard phase separation is the core mechanism that eliminates subgoal
+thrashing.
+
+To prevent oscillation between competing candidates, FSE enforces a
+\emph{commitment invariant}: the subgoal may not be changed until both
+a temporal and a spatial condition are met:
+\begin{equation}
+  t - t_{\text{commit}} > T_c
+  \quad\wedge\quad
+  \|p_t - p_{\text{commit}}\| > D_c,
+  \label{eq:commitment}
+\end{equation}
+where $t_{\text{commit}}$ and $p_{\text{commit}}$ are recorded upon entry
+into \textsc{Approach}, $T_c$ is the minimum commitment duration, and $D_c$
+is the minimum commitment distance.
+The conjunction of both conditions is essential: requiring only time would
+allow the agent to wait passively; requiring only distance would allow a
+brief lunge followed by retreat.
+Together they guarantee that the agent makes a genuine physical attempt to
+reach the candidate before any reconsideration is permitted.
+
+\emph{Transition guards:}
+(a)~\emph{Arrival}: $\|p_t - p_{c^*}\| < r_v$ $\Rightarrow$ transition to
+\textsc{Verify}.
+(b)~\emph{Failure}: planner reports unreachable \emph{and} recovery
+manoeuvre (Section~\ref{sec:stability}) fails $\Rightarrow$ set
+$f_{c^*} \leftarrow 1$, transition to \textsc{Failover}.
+
+\paragraph{\textsc{Verify} ($q = \textsc{Ve}$): close-range confirmation.}
+The agent performs a short in-place rotation sweep, gathering dense
+observations of the candidate vicinity.
+This stage acts as a \emph{second-stage classifier}: while long-range
+detection may suffer from viewpoint ambiguity, close-range ITM scoring
+with BLIP-2 provides a high-confidence verification signal.
+
+\emph{Transition guards:}
+(a)~\emph{Confirm}: $\exists\, d \in \mathcal{D}_t$ with $\text{ITM}(d) \ge
+\tau_v$ $\Rightarrow$ issue \textsc{Stop}, transition to \textsc{Success}.
+(b)~\emph{Reject}: sweep completes without confirmation $\Rightarrow$ apply
+negative update (Eq.~\eqref{eq:neg_update}), set $v_i \leftarrow 1$,
+transition to \textsc{Failover}.
+
+\paragraph{\textsc{Failover} ($q = \textsc{Fa}$): structured recovery.}
+When a candidate is rejected or unreachable, FSE consults the object memory
+for the next viable alternative.
+
+\emph{Transition guards:}
+(a)~$\exists\, c_j$ with $f_j = 0$, $v_j = 0$, and $\pi_j > 0$
+$\Rightarrow$ transition to \textsc{Approach} with $c^* \leftarrow c_j$.
+(b)~No viable candidate $\Rightarrow$ transition to \textsc{Search}.
+This two-branch structure guarantees \emph{deadlock freedom}: regardless of
+how many candidates have been rejected, there is always a well-defined
+next action.
+
+\paragraph{\textsc{Success} ($q = \textsc{Sc}$).} Terminal state.
+
+The complete per-step decision procedure is given in
+Algorithm~\ref{alg:fse} (Appendix~\ref{app:algorithm}).
+
+\paragraph{Illustrative example.}
+Consider an agent searching for a \emph{toilet}.
+During \textsc{Search} it traverses the living room and hallway; the
+exploration memory records visited cells and the revisit penalty prevents
+backtracking.
+Upon entering the bathroom, GroundingDINO fires with moderate confidence
+($\hat{c}_1 = 0.35$); the guard $\hat{c}_1 \ge \tau_d$ triggers a
+transition to \textsc{Suspect}.
+A second observation within $T_s$ seconds raises $\hat{c}_1$ to
+$0.35 + \alpha = 0.50 = \tau_c$, triggering \textsc{Approach}.
+The commitment invariant (Eq.~\eqref{eq:commitment}) locks the subgoal.
+Meanwhile, a momentary false positive on a white trash can produces a
+competing candidate in the kitchen with $\hat{c}_2 = 0.32$; because
+$\hat{c}_2 < \hat{c}_1$ and the commitment invariant has not been satisfied,
+the switch is blocked.
+The agent reaches $r_v$ of the toilet and enters \textsc{Verify}; a
+close-range ITM score of $0.72 > \tau_v$ confirms the target.
+Under a memoryless baseline the kitchen false positive would have triggered
+a subgoal switch, the agent would have left the bathroom, and the episode
+would likely have timed out.
+
+% ------------------------------------------------------------------
+\subsection{Commitment and Stability Controls}
+\label{sec:stability}
+
+The state machine governs \emph{when} subgoal changes are permitted; the
+stability controls ensure that the agent makes progress \emph{within} each
+phase.
+
+\subsubsection{Anti-Spin Constraint}
+
+Rotational stagnation arises when the best-scoring frontier requires only a
+turn and the agent spins in place across many consecutive steps.
+FSE detects this condition by maintaining two per-step accumulators:
+\begin{equation}
+  \psi^{(t)} = \psi^{(t-1)} + |\dot\theta_t|\,\Delta t, \qquad
+  \phi^{(t)} = \phi^{(t-1)} + \|p_t - p_{t-1}\|,
+  \label{eq:spin}
+\end{equation}
+where $\dot\theta_t$ is the angular velocity, $\Delta t$ is the step
+duration, and $\|p_t - p_{t-1}\|$ is the translational displacement.
+The spin accumulator $\psi$ integrates total rotation; the translation
+accumulator $\phi$ integrates total displacement.
+When $\psi > B_\psi$ and $\phi < d_{\min}$ simultaneously, the agent is in a
+rotational loop: it has rotated more than $B_\psi$ radians without
+translating at least $d_{\min}$ metres.
+In this regime, any subgoal reachable by turning alone is forbidden; the
+agent must select a frontier requiring genuine forward motion.
+Both accumulators reset upon a state transition or when $\phi$ exceeds
+$d_{\min}$, making the constraint \emph{self-lifting}: it activates only
+when needed and releases as soon as forward progress resumes.
+
+\subsubsection{Deterministic Fallback}
+
+Even with anti-spin control, the agent may encounter situations where no
+reachable frontier exists (e.g.\ a dead-end corridor) or where the approach
+path is blocked by an obstacle not represented in the occupancy map.
+FSE provides a deterministic fallback that activates under two conditions:
+(a)~\textsc{Search} yields no reachable frontier for $N_{\text{stall}}$
+consecutive steps, or (b)~the approach recovery sequence fails to produce
+measurable displacement.
+
+The fallback executes three steps in order: (1)~invoke the planner's
+escape-stuck routine, which commands a fixed sequence of primitive motions
+to extricate the agent; (2)~select a \emph{dormant frontier}---one not
+visited in the past $\tau_f$ seconds---from the exploration memory;
+(3)~return control to the normal state machine as soon as a valid subgoal
+is found.
+Crucially, the fallback does not modify any FSE memory: the belief states
+and exploration history are fully preserved, ensuring continuity of the
+evidence-driven decision process.
+
+% ------------------------------------------------------------------
+\subsection{Structural Properties}
+\label{sec:properties}
+
+We highlight three properties of the FSE framework that follow directly from
+its design.
+
+\emph{Deadlock freedom.}
+\textsc{Failover} always transitions either to \textsc{Approach} (if an
+unfailed candidate exists) or to \textsc{Search} (otherwise), and the
+deterministic fallback guarantees that \textsc{Search} can always produce a
+subgoal.
+Hence no state is absorbing except \textsc{Success}, and the agent is
+guaranteed a well-defined action at every step.
+
+\emph{Bounded false-alarm cost.}
+\textsc{Suspect} imposes a hard time limit of $T_s$ seconds on unconfirmed
+candidates.
+A false alarm therefore costs at most $T_s$ seconds of the navigation
+budget, after which the agent returns to full exploration---in contrast to
+memoryless systems that may pursue a false positive indefinitely.
+
+\emph{Monotonic negative evidence.}
+Because $\gamma > 0$ and the additive term in Eq.~\eqref{eq:neg_update} is
+never reset, the negative-evidence counter $n_i$ is monotonically
+non-decreasing.
+Combined with the permanent exclusion of candidates with $f_i = 1$, this
+ensures that the agent never revisits a candidate that has been conclusively
+refuted---a property that memoryless systems cannot guarantee.
+
+% ------------------------------------------------------------------
+\subsection{Implementation Details}
+\label{sec:impl}
+
+FSE is implemented as a single ROS node subscribing to object point clouds
+and pose estimates and publishing discrete actions.
+The perception backbone comprises
+GroundingDINO~\citep{liu2024groundingdino} for open-vocabulary detection,
+BLIP-2~\citep{li2023blip2} for image--text matching,
+YOLOv7~\citep{wang2023yolov7} for fast category detection, and
+MobileSAM~\citep{zhang2023mobilesam} for segmentation; all are taken from the
+ApexNav baseline~\citep{liang2025apexnav} without modification.
+The low-level planner (FLAM) is likewise unmodified.
+
+All FSE parameters are fixed across all experiments and all scenes:
+$\alpha{=}0.15$, $\gamma{=}0.5$, $\delta{=}0.7$,
+$r_m{=}0.5$\,m, $r_n{=}1.0$\,m, $r_v{=}0.6$\,m, $r_a{=}1.5$\,m,
+$T_c{=}3$\,s, $D_c{=}0.8$\,m, $T_s{=}4$\,s,
+$B_\psi{=}6$\,s, $d_{\min}{=}0.5$\,m,
+$\lambda_n{=}0.3$, $\lambda_r{=}0.2$, $k{=}1.0$, $\tau{=}60$\,s.
+No parameter was tuned per scene or per object category.
+FSE adds fewer than 0.5\,ms of compute per step on a single CPU core,
+which is negligible compared to the VLM inference time (${\sim}200$\,ms).

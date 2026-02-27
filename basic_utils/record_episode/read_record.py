@@ -72,6 +72,14 @@ def read_record(continue_path, flag_once=False):
                     r"Total Distance to Goal\s+\|\s+([\d\.]+)", latest_record
                 ).group(1)
             )
+            distance_to_goal_reward_match = re.search(
+                r"Total Distance to Goal Reward\s+\|\s+([\d\.]+)",
+                latest_record,
+            )
+            if distance_to_goal_reward_match:
+                distance_to_goal_reward_all = float(
+                    distance_to_goal_reward_match.group(1)
+                )
 
             # Extract task number and time spent
             num_total = int(

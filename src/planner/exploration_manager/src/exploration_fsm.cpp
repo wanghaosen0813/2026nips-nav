@@ -3,6 +3,9 @@
 #include <exploration_manager/exploration_fsm.h>
 #include <exploration_manager/exploration_data.h>
 #include <vis_utils/planning_visualization.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace apexnav_planner {
 void ExplorationFSM::init(ros::NodeHandle& nh)
@@ -18,6 +21,7 @@ void ExplorationFSM::init(ros::NodeHandle& nh)
   fp_->vis_scale_ = expl_manager_->sdf_map_->getResolution() * FSMConstants::VIS_SCALE_FACTOR;
 
   state_ = ROS_STATE::INIT;
+  resetExecutiveMemory();
 
   /* ROS Timer */
   exec_timer_ = nh.createTimer(
@@ -136,55 +140,478 @@ void ExplorationFSM::FSMCallback(const ros::TimerEvent& e)
   exec_timer_.start();
 }
 
-/**
- * @brief Plan the next action based on current state and environment
- * @return Final result indicating the planned action type and exploration state
- *
- * This is the core planning function that decides what action the robot should take next.
- * It handles obstacle avoidance, frontier exploration, object search, and stuck recovery.
- */
-int ExplorationFSM::callActionPlanner()
+void ExplorationFSM::resetExecutiveMemory()
 {
-  const double stucking_distance = FSMConstants::STUCKING_DISTANCE;
-  const double reach_distance = FSMConstants::REACH_DISTANCE;
-  const double soft_reach_distance = FSMConstants::SOFT_REACH_DISTANCE;
+  executive_state_ = ExecutiveState::SEARCH;
+  executive_state_enter_time_ = ros::Time::now().toSec();
+  next_candidate_id_ = 0;
+  suspect_candidate_id_ = -1;
+  active_candidate_id_ = -1;
+  verify_turn_count_ = 0;
+  verify_detection_confirmed_ = false;
+  current_subgoal_ = SubgoalDecision();
+  object_memory_.clear();
+  recently_visited_cells_.clear();
+  failed_subgoals_.clear();
+  spin_accumulator_ = 0.0;
+  translation_accumulator_ = 0.0;
+  subgoal_stall_count_ = 0;
+  legacy_fallback_mode_ = true;
+  approach_recovery_step_ = 0;
+  approach_recovery_active_ = false;
+  executive_failover_count_ = 0;
+  frontier_change_flag_ = false;
+  last_exec_time_ = -1.0;
+  last_exec_yaw_ = 0.0;
+  last_exec_pos_ = Vector2d::Zero();
+  current_subgoal_start_time_ = -1.0;
+  current_subgoal_start_pose_ = Vector2d::Zero();
+  called_frontier_planner_ = false;
+}
 
-  bool frontier_change_flag = updateFrontierAndObject();
+void ExplorationFSM::transitionExecutiveState(ExecutiveState new_state, const string& reason)
+{
+  if (new_state == executive_state_)
+    return;
 
-  int expl_res, final_res;
-  Eigen::Vector2d current_pos = Eigen::Vector2d(fd_->start_pt_(0), fd_->start_pt_(1));
-  Eigen::Vector2d last_pos = Eigen::Vector2d(fd_->last_start_pos_(0), fd_->last_start_pos_(1));
-  double current_yaw = fd_->start_yaw_(0);
-  fd_->last_start_pos_ = fd_->start_pt_;
+  bool valid_transition = false;
+  switch (executive_state_) {
+    case ExecutiveState::SEARCH:
+      valid_transition = (new_state == ExecutiveState::SUSPECT);
+      break;
+    case ExecutiveState::SUSPECT:
+      valid_transition =
+          (new_state == ExecutiveState::APPROACH || new_state == ExecutiveState::SEARCH);
+      break;
+    case ExecutiveState::APPROACH:
+      valid_transition = (new_state == ExecutiveState::VERIFY || new_state == ExecutiveState::FAILOVER);
+      break;
+    case ExecutiveState::VERIFY:
+      valid_transition = (new_state == ExecutiveState::SUCCESS || new_state == ExecutiveState::FAILOVER);
+      break;
+    case ExecutiveState::FAILOVER:
+      valid_transition =
+          (new_state == ExecutiveState::APPROACH || new_state == ExecutiveState::SEARCH);
+      break;
+    case ExecutiveState::SUCCESS:
+      valid_transition = false;
+      break;
+  }
+  ROS_ASSERT_MSG(valid_transition, "Invalid executive transition: %d -> %d",
+      static_cast<int>(executive_state_), static_cast<int>(new_state));
 
-  // Reach the object - check if close enough to target object
-  if (fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT &&
-      (current_pos - expl_manager_->ed_->next_pos_).norm() < reach_distance) {
-    ROS_ERROR("Reach the object successfully!!!");
-    final_res = FINAL_RESULT::REACH_OBJECT;
-    return final_res;
+  ROS_INFO("[Executive] %s: %d -> %d", reason.c_str(), static_cast<int>(executive_state_),
+      static_cast<int>(new_state));
+  executive_state_ = new_state;
+  executive_state_enter_time_ = ros::Time::now().toSec();
+  spin_accumulator_ = 0.0;
+  translation_accumulator_ = 0.0;
+  subgoal_stall_count_ = 0;
+  current_subgoal_start_time_ = -1.0;
+  current_subgoal_start_pose_ = Vector2d::Zero();
+  if (new_state == ExecutiveState::FAILOVER) {
+    executive_failover_count_++;
+  }
+  if (new_state == ExecutiveState::SUCCESS) {
+    executive_failover_count_ = 0;
+    legacy_fallback_mode_ = false;
   }
 
-  /*******  Escape-from-stuck logic START *******/
-  // Detect if robot is stuck and initiate escape sequence
+  if (new_state == ExecutiveState::SEARCH || new_state == ExecutiveState::SUSPECT) {
+    active_candidate_id_ = -1;
+  }
+  if (new_state != ExecutiveState::APPROACH) {
+    current_subgoal_ = SubgoalDecision();
+  }
+  if (new_state == ExecutiveState::SUSPECT)
+    current_subgoal_ = SubgoalDecision();
+  if (new_state == ExecutiveState::VERIFY) {
+    verify_turn_count_ = 0;
+    verify_detection_confirmed_ = false;
+  }
+  if (new_state != ExecutiveState::APPROACH) {
+    approach_recovery_active_ = false;
+    approach_recovery_step_ = 0;
+  }
+}
+
+ObjectCandidate* ExplorationFSM::getCandidate(int id)
+{
+  for (auto& candidate : object_memory_) {
+    if (candidate.id == id)
+      return &candidate;
+  }
+  return nullptr;
+}
+
+const ObjectCandidate* ExplorationFSM::getCandidate(int id) const
+{
+  for (const auto& candidate : object_memory_) {
+    if (candidate.id == id)
+      return &candidate;
+  }
+  return nullptr;
+}
+
+void ExplorationFSM::updateExplorationMemory(
+    double now, const Vector2d& current_pos, double current_yaw)
+{
+  Eigen::Vector2i idx;
+  expl_manager_->sdf_map_->posToIndex(current_pos, idx);
+  if (expl_manager_->sdf_map_->isInMap(idx)) {
+    int adr = expl_manager_->sdf_map_->toAddress(idx);
+    recently_visited_cells_[adr] = now;
+  }
+
+  if (last_exec_time_ > 0.0) {
+    double dt = std::max(1e-3, now - last_exec_time_);
+    double delta_yaw = current_yaw - last_exec_yaw_;
+    wrapAngle(delta_yaw);
+    double translation = (current_pos - last_exec_pos_).norm();
+    translation_accumulator_ += translation;
+    if (translation_accumulator_ >= 0.5) {
+      spin_accumulator_ = 0.0;
+      translation_accumulator_ = 0.0;
+    }
+    else if (translation < 0.05 && std::fabs(delta_yaw) > 1e-3) {
+      spin_accumulator_ += dt;
+    }
+
+    if (translation < 0.05) {
+      subgoal_stall_count_++;
+    }
+    else if (translation > 0.10) {
+      subgoal_stall_count_ = 0;
+    }
+  }
+
+  last_exec_time_ = now;
+  last_exec_yaw_ = current_yaw;
+  last_exec_pos_ = current_pos;
+}
+
+void ExplorationFSM::updateObjectMemory(double now)
+{
+  auto& averages = expl_manager_->ed_->object_averages_;
+  auto& labels = expl_manager_->ed_->object_labels_;
+  int num = std::min((int)averages.size(), (int)labels.size());
+
+  for (int i = 0; i < num; ++i) {
+    const Vector2d& det_pos = averages[i];
+    const bool is_target_detection = (labels[i] == 0);
+    const double confidence_gain =
+        is_target_detection ? ExecutiveConstants::ALPHA : ExecutiveConstants::ALPHA * 0.05;
+    int matched_idx = -1;
+    double best_dist = ExecutiveConstants::CANDIDATE_MERGE_RADIUS;
+    for (int j = 0; j < (int)object_memory_.size(); ++j) {
+      double dist = (object_memory_[j].position - det_pos).norm();
+      if (dist <= best_dist) {
+        best_dist = dist;
+        matched_idx = j;
+      }
+    }
+
+    if (matched_idx >= 0) {
+      auto& candidate = object_memory_[matched_idx];
+      candidate.position = 0.7 * candidate.position + 0.3 * det_pos;
+      if (is_target_detection) {
+        candidate.target_observation_count++;
+        candidate.confidence = std::min(1.0, candidate.confidence + confidence_gain);
+      }
+      else {
+        candidate.non_target_observation_count++;
+        if (candidate.target_observation_count > 0)
+          candidate.confidence = std::min(1.0, candidate.confidence + confidence_gain);
+        else
+          candidate.confidence = std::min(0.18, candidate.confidence + confidence_gain);
+      }
+      candidate.last_seen_time = now;
+    }
+    else {
+      ObjectCandidate candidate;
+      candidate.id = next_candidate_id_++;
+      candidate.position = det_pos;
+      candidate.confidence = confidence_gain;
+      candidate.first_seen_time = now;
+      candidate.last_seen_time = now;
+      if (is_target_detection)
+        candidate.target_observation_count = 1;
+      else
+        candidate.non_target_observation_count = 1;
+      object_memory_.push_back(candidate);
+    }
+  }
+}
+
+double ExplorationFSM::computeRevisitPenalty(const Vector2d& pos, double now) const
+{
+  Eigen::Vector2i idx;
+  expl_manager_->sdf_map_->posToIndex(pos, idx);
+  if (!expl_manager_->sdf_map_->isInMap(idx))
+    return 0.0;
+  int adr = expl_manager_->sdf_map_->toAddress(idx);
+  auto iter = recently_visited_cells_.find(adr);
+  if (iter == recently_visited_cells_.end())
+    return 0.0;
+  double dt = std::max(0.0, now - iter->second);
+  return ExecutiveConstants::REVISIT_PENALTY_K *
+         std::exp(-dt / ExecutiveConstants::REVISIT_PENALTY_TAU);
+}
+
+double ExplorationFSM::computeFailurePenalty(const Vector2d& pos) const
+{
+  Eigen::Vector2i idx;
+  expl_manager_->sdf_map_->posToIndex(pos, idx);
+  if (!expl_manager_->sdf_map_->isInMap(idx))
+    return 0.0;
+
+  double penalty = 0.0;
+  for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -1; dy <= 1; ++dy) {
+      Eigen::Vector2i nbr = idx + Eigen::Vector2i(dx, dy);
+      if (!expl_manager_->sdf_map_->isInMap(nbr))
+        continue;
+      int adr = expl_manager_->sdf_map_->toAddress(nbr);
+      auto iter = failed_subgoals_.find(adr);
+      if (iter != failed_subgoals_.end())
+        penalty = std::max(penalty, iter->second);
+    }
+  }
+  return penalty;
+}
+
+void ExplorationFSM::addFailedSubgoalPenalty(const Vector2d& pos)
+{
+  Eigen::Vector2i idx;
+  expl_manager_->sdf_map_->posToIndex(pos, idx);
+  if (!expl_manager_->sdf_map_->isInMap(idx))
+    return;
+  int adr = expl_manager_->sdf_map_->toAddress(idx);
+  failed_subgoals_[adr] += ExecutiveConstants::FAILURE_PENALTY_INC;
+}
+
+int ExplorationFSM::selectBestCandidate(double now, bool allow_visited) const
+{
+  int best_id = -1;
+  double best_priority = -std::numeric_limits<double>::max();
+  for (const auto& candidate : object_memory_) {
+    if (candidate.failed)
+      continue;
+    if (!allow_visited && candidate.visited)
+      continue;
+    if (candidate.target_observation_count <= 0)
+      continue;
+
+    double priority = candidate.confidence - candidate.negative_evidence -
+                      computeRevisitPenalty(candidate.position, now) -
+                      computeFailurePenalty(candidate.position);
+    if (priority > best_priority) {
+      best_priority = priority;
+      best_id = candidate.id;
+    }
+  }
+  if (best_id >= 0) {
+    const auto* candidate = getCandidate(best_id);
+    ROS_ASSERT_MSG(candidate != nullptr && !candidate->failed,
+        "Failed candidate selected in executive layer");
+  }
+  return best_id;
+}
+
+bool ExplorationFSM::hasRecentDetection(int candidate_id, double now) const
+{
+  const ObjectCandidate* candidate = getCandidate(candidate_id);
+  if (candidate == nullptr)
+    return false;
+  if (candidate->target_observation_count <= 0)
+    return false;
+  return (now - candidate->last_seen_time) <= 1.0 && candidate->confidence >= 0.20;
+}
+
+bool ExplorationFSM::findApproachSubgoal(
+    int candidate_id, const Vector2d& current_pos, SubgoalDecision& decision) const
+{
+  const ObjectCandidate* candidate = getCandidate(candidate_id);
+  if (candidate == nullptr)
+    return false;
+
+  vector<Vector2d> best_path;
+  Vector2d best_pos = candidate->position;
+  double best_len = std::numeric_limits<double>::max();
+  auto* path_finder = expl_manager_->path_finder_.get();
+  path_finder->reset();
+  if (path_finder->astarSearch(current_pos, candidate->position, 0.25, 0.01) == Astar2D::REACH_END) {
+    best_path = path_finder->getPath();
+    best_len = Astar2D::pathLength(best_path);
+  }
+
+  const vector<double> radii = { 0.30, 0.50, 0.70, 0.90 };
+  const vector<double> angles = { 0.0, M_PI / 6.0, -M_PI / 6.0, M_PI / 3.0, -M_PI / 3.0,
+    M_PI / 2.0, -M_PI / 2.0, 2.0 * M_PI / 3.0, -2.0 * M_PI / 3.0, M_PI };
+  for (double radius : radii) {
+    for (double angle : angles) {
+      Vector2d view_pos = candidate->position + Vector2d(std::cos(angle), std::sin(angle)) * radius;
+      if (!expl_manager_->sdf_map_->isInMap(view_pos))
+        continue;
+      if (expl_manager_->sdf_map_->getInflateOccupancy(view_pos) == 1)
+        continue;
+      path_finder->reset();
+      if (path_finder->astarSearch(current_pos, view_pos, 0.25, 0.01) != Astar2D::REACH_END)
+        continue;
+      vector<Vector2d> path = path_finder->getPath();
+      double path_len = Astar2D::pathLength(path);
+      if (path_len < best_len) {
+        best_len = path_len;
+        best_pos = view_pos;
+        best_path = path;
+      }
+    }
+  }
+
+  if (best_path.empty())
+    return false;
+
+  decision.type = SubgoalType::CANDIDATE;
+  decision.candidate_id = candidate_id;
+  decision.position = best_pos;
+  decision.path = best_path;
+  decision.valid = true;
+  return true;
+}
+
+bool ExplorationFSM::findFrontierSubgoal(
+    const Vector2d& current_pos, double now, SubgoalDecision& decision, double min_distance)
+{
+  called_frontier_planner_ = true;
+  auto& frontier_averages = expl_manager_->ed_->frontier_averages_;
+  auto& frontiers = expl_manager_->ed_->frontiers_;
+  if (frontier_averages.empty())
+    return false;
+
+  auto* path_finder = expl_manager_->path_finder_.get();
+  double best_score = -std::numeric_limits<double>::max();
+  double best_len = std::numeric_limits<double>::max();
+  Vector2d best_pos = Vector2d::Zero();
+  vector<Vector2d> best_path;
+
+  int num = std::min((int)frontier_averages.size(), (int)frontiers.size());
+  for (int i = 0; i < num; ++i) {
+    const Vector2d& frontier_pos = frontier_averages[i];
+    path_finder->reset();
+    if (path_finder->astarSearch(current_pos, frontier_pos, 0.25, 0.01) != Astar2D::REACH_END)
+      continue;
+    vector<Vector2d> path = path_finder->getPath();
+    if (path.empty())
+      continue;
+    double path_len = Astar2D::pathLength(path);
+    if (path_len + 1e-6 < min_distance)
+      continue;
+    double info_gain = static_cast<double>(frontiers[i].size());
+    double score =
+        info_gain - computeRevisitPenalty(frontier_pos, now) - computeFailurePenalty(frontier_pos);
+    if (score > best_score || (std::fabs(score - best_score) < 1e-6 && path_len < best_len)) {
+      best_score = score;
+      best_len = path_len;
+      best_pos = frontier_pos;
+      best_path = path;
+    }
+  }
+
+  if (best_path.empty())
+    return false;
+
+  decision.type = SubgoalType::FRONTIER;
+  decision.candidate_id = -1;
+  decision.position = best_pos;
+  decision.path = best_path;
+  decision.valid = true;
+  return true;
+}
+
+bool ExplorationFSM::findTranslationSubgoal(
+    const Vector2d& current_pos, double current_yaw, SubgoalDecision& decision) const
+{
+  auto* path_finder = expl_manager_->path_finder_.get();
+  const vector<double> distances = { ExecutiveConstants::MIN_TRANSLATION, 0.8, 1.0, 1.2 };
+  const vector<double> yaw_offsets = { 0.0, M_PI / 6.0, -M_PI / 6.0, M_PI / 3.0, -M_PI / 3.0,
+    M_PI / 2.0, -M_PI / 2.0, 2.0 * M_PI / 3.0, -2.0 * M_PI / 3.0, M_PI };
+
+  for (double dist : distances) {
+    for (double yaw_offset : yaw_offsets) {
+      double heading = current_yaw + yaw_offset;
+      Vector2d target = current_pos + Vector2d(std::cos(heading), std::sin(heading)) * dist;
+      if (!expl_manager_->sdf_map_->isInMap(target))
+        continue;
+      if (expl_manager_->sdf_map_->getInflateOccupancy(target) == 1)
+        continue;
+      path_finder->reset();
+      if (path_finder->astarSearch(current_pos, target, 0.25, 0.01) != Astar2D::REACH_END)
+        continue;
+      decision.type = SubgoalType::FRONTIER;
+      decision.candidate_id = -1;
+      decision.position = target;
+      decision.path = path_finder->getPath();
+      decision.valid = !decision.path.empty();
+      if (decision.valid)
+        return true;
+    }
+  }
+  return false;
+}
+
+bool ExplorationFSM::commitmentSatisfied(double now, const Vector2d& current_pos) const
+{
+  if (current_subgoal_start_time_ < 0.0)
+    return true;
+  if ((now - current_subgoal_start_time_) >= ExecutiveConstants::T_COMMIT)
+    return true;
+  if ((current_pos - current_subgoal_start_pose_).norm() >= ExecutiveConstants::D_COMMIT)
+    return true;
+  return false;
+}
+
+void ExplorationFSM::startCommitment(
+    double now, const Vector2d& current_pos, const SubgoalDecision& subgoal)
+{
+  current_subgoal_ = subgoal;
+  current_subgoal_start_time_ = now;
+  current_subgoal_start_pose_ = current_pos;
+  subgoal_stall_count_ = 0;
+}
+
+double ExplorationFSM::distanceToSubgoal(
+    const SubgoalDecision& subgoal, const Vector2d& current_pos) const
+{
+  if (!subgoal.valid)
+    return std::numeric_limits<double>::max();
+  return (subgoal.position - current_pos).norm();
+}
+
+int ExplorationFSM::planActionFromSubgoal(
+    const SubgoalDecision& subgoal, const Vector2d& current_pos, double current_yaw)
+{
+  if (!subgoal.valid || subgoal.path.empty())
+    return ACTION::STOP;
+  return planNextBestAction(current_pos, current_yaw, subgoal.path);
+}
+
+int ExplorationFSM::callLegacyPlannerStep(
+    double now, const Vector2d& current_pos, double current_yaw, int& final_res)
+{
+  (void)now;
+  Vector2d last_pos(fd_->last_start_pos_(0), fd_->last_start_pos_(1));
+  const double stucking_distance = FSMConstants::STUCKING_DISTANCE;
+
   int last_action = fd_->newest_action_;
   if (!fd_->escape_stucking_flag_ && (current_pos - last_pos).norm() < stucking_distance &&
       last_action == ACTION::MOVE_FORWARD) {
-    if (fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT &&
-        (current_pos - expl_manager_->ed_->next_pos_).norm() < soft_reach_distance) {
-      ROS_ERROR("Reach the object successfully!!!");
-      final_res = FINAL_RESULT::REACH_OBJECT;
-      return final_res;
-    }
-
     bool past_stucking_flag = false;
     for (auto stucking_point : fd_->stucking_points_) {
       Vector2d stucking_pos = Vector2d(stucking_point(0), stucking_point(1));
       double stucking_yaw = stucking_point(2);
       if ((stucking_pos - current_pos).norm() < stucking_distance &&
-          fabs(stucking_yaw - current_yaw) < FSMConstants::ACTION_ANGLE) {
+          std::fabs(stucking_yaw - current_yaw) < FSMConstants::ACTION_ANGLE) {
         past_stucking_flag = true;
-        ROS_ERROR("Still stuck at the same place");
         break;
       }
     }
@@ -197,12 +624,10 @@ int ExplorationFSM::callActionPlanner()
   }
 
   if (fd_->escape_stucking_flag_ && (current_pos - last_pos).norm() >= stucking_distance) {
-    ROS_ERROR("Escaped from stuck state.");
     fd_->escape_stucking_flag_ = false;
   }
 
   if (fd_->escape_stucking_flag_) {
-    ROS_ERROR("Escaping stuck...");
     if (fd_->escape_stucking_count_ == 0)
       fd_->newest_action_ = ACTION::TURN_RIGHT;
     else if (fd_->escape_stucking_count_ == 1)
@@ -224,8 +649,6 @@ int ExplorationFSM::callActionPlanner()
     else if (fd_->escape_stucking_count_ == 9)
       fd_->newest_action_ = ACTION::MOVE_FORWARD;
     else {
-      // Failed to escape - mark area as occupied and add to stuck points
-      ROS_ERROR("Cannot escape stuck state.");
       fd_->escape_stucking_flag_ = false;
       expl_manager_->sdf_map_->setForceOccGrid(current_pos);
       double forward_distance = FSMConstants::FORWARD_DISTANCE;
@@ -246,23 +669,22 @@ int ExplorationFSM::callActionPlanner()
 
     if (fd_->escape_stucking_flag_) {
       fd_->escape_stucking_count_++;
-      return fd_->final_result_;
+      final_res = fd_->final_result_;
+      return fd_->newest_action_;
     }
   }
 
-  /*******  Decide whether to replan path (stability heuristic) START *******/
-  // Use path stability to reduce oscillation between different frontier targets
   vector<Vector2d> last_next_best_path = expl_manager_->ed_->next_best_path_;
   Vector2d last_next_pos = expl_manager_->ed_->next_pos_;
   if (fd_->dormant_frontier_flag_) {
     fd_->replan_flag_ = true;
     fd_->dormant_frontier_flag_ = false;
   }
-  else if (fd_->final_result_ == FINAL_RESULT::EXPLORE && !frontier_change_flag)
+  else if (fd_->final_result_ == FINAL_RESULT::EXPLORE && !frontier_change_flag_) {
     fd_->replan_flag_ = false;
+  }
 
-  expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, fd_->start_yaw_(0));
-
+  int expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, fd_->start_yaw_(0));
   if (expl_res != EXPL_RESULT::EXPLORATION) {
     fd_->replan_flag_ = true;
   }
@@ -271,14 +693,7 @@ int ExplorationFSM::callActionPlanner()
     expl_manager_->ed_->next_pos_ = last_next_pos;
     fd_->replan_flag_ = true;
   }
-  /*******  Decide whether to replan path (stability heuristic) END *******/
 
-  // Publish exploration result to monitor
-  std_msgs::Int32 expl_result_msg;
-  expl_result_msg.data = expl_res;
-  expl_result_pub_.publish(expl_result_msg);
-
-  // Determine current high-level state based on exploration results
   if (expl_res == EXPL_RESULT::EXPLORATION)
     final_res = FINAL_RESULT::EXPLORE;
   else if (expl_res == EXPL_RESULT::NO_COVERABLE_FRONTIER ||
@@ -288,38 +703,29 @@ int ExplorationFSM::callActionPlanner()
     final_res = FINAL_RESULT::SEARCH_OBJECT;
 
   if (final_res == FINAL_RESULT::NO_FRONTIER || expl_manager_->ed_->next_best_path_.empty()) {
-    ROS_WARN("No (passable) frontier");
-    return final_res;
+    return ACTION::STOP;
   }
 
   Eigen::Vector2d end_pos = expl_manager_->ed_->next_pos_;
   Eigen::Vector2d last_end_pos = fd_->last_next_pos_;
   fd_->last_next_pos_ = end_pos;
   double min_dist = (current_pos - end_pos).norm();
-  ROS_WARN("To the next point (%.2fm %.2fm), distance = %.2f m", end_pos(0), end_pos(1), min_dist);
 
-  // Handling being stuck while exploring toward a specific frontier
   if (final_res == FINAL_RESULT::EXPLORE) {
-    // Force dormant if very close to target but still exploring
     if (min_dist < FSMConstants::FORCE_DORMANT_DISTANCE) {
-      ROS_ERROR("Force set dormant frontier.");
       expl_manager_->frontier_map2d_->setForceDormantFrontier(end_pos);
       fd_->dormant_frontier_flag_ = true;
     }
 
-    // Count consecutive times with same target position while stuck
     if ((end_pos - last_end_pos).norm() < 1e-3 &&
         (current_pos - last_pos).norm() < stucking_distance) {
       fd_->stucking_next_pos_count_++;
-      ROS_ERROR_COND(fd_->stucking_next_pos_count_ > 8, "stucking_next_pos_count_ = %d",
-          fd_->stucking_next_pos_count_);
     }
-    else
+    else {
       fd_->stucking_next_pos_count_ = 0;
+    }
 
-    // Mark frontier as dormant if stuck too long with same target
     if (fd_->stucking_next_pos_count_ >= FSMConstants::MAX_STUCKING_NEXT_POS_COUNT) {
-      ROS_ERROR("Set dormant frontier.");
       fd_->stucking_action_count_ = 0;
       fd_->stucking_next_pos_count_ = 0;
       expl_manager_->frontier_map2d_->setForceDormantFrontier(end_pos);
@@ -327,29 +733,394 @@ int ExplorationFSM::callActionPlanner()
     }
   }
 
-  // Track consecutive stuck actions globally
   if ((current_pos - last_pos).norm() < stucking_distance) {
     fd_->stucking_action_count_++;
-    ROS_ERROR_COND(fd_->stucking_action_count_ > 15, "Stucking action count = %d",
-        fd_->stucking_action_count_);
   }
-  else
+  else {
     fd_->stucking_action_count_ = 0;
-
-  // If stuck for too long globally, terminate episode
-  if (fd_->stucking_action_count_ >= FSMConstants::MAX_STUCKING_COUNT) {
-    ROS_ERROR("Stuck for too long, stopping episode.");
-    final_res = FINAL_RESULT::STUCKING;
-    return final_res;
   }
 
-  // Plan specific action based on exploration result
-  if (expl_res == EXPL_RESULT::SEARCH_EXTREME)
-    fd_->newest_action_ =
-        planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_, false);
-  else
-    fd_->newest_action_ =
-        planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_);
+  if (fd_->stucking_action_count_ >= FSMConstants::MAX_STUCKING_COUNT) {
+    final_res = FINAL_RESULT::STUCKING;
+    return ACTION::STOP;
+  }
+
+  if (expl_res == EXPL_RESULT::SEARCH_EXTREME) {
+    return planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_, false);
+  }
+  return planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_);
+}
+
+int ExplorationFSM::runApproachRecovery()
+{
+  static const int kRecoverySequence[] = {
+    ACTION::TURN_RIGHT, ACTION::MOVE_FORWARD, ACTION::TURN_RIGHT, ACTION::MOVE_FORWARD,
+    ACTION::TURN_LEFT, ACTION::TURN_LEFT, ACTION::TURN_LEFT, ACTION::MOVE_FORWARD,
+    ACTION::TURN_LEFT, ACTION::MOVE_FORWARD
+  };
+  static const int kRecoverySequenceSize =
+      static_cast<int>(sizeof(kRecoverySequence) / sizeof(kRecoverySequence[0]));
+
+  if (!approach_recovery_active_) {
+    return ACTION::STOP;
+  }
+  if (approach_recovery_step_ >= kRecoverySequenceSize) {
+    return ACTION::STOP;
+  }
+  int action = kRecoverySequence[approach_recovery_step_];
+  approach_recovery_step_++;
+  return action;
+}
+
+int ExplorationFSM::executeSearchState(
+    double now, const Vector2d& current_pos, double current_yaw, int& final_res)
+{
+  final_res = FINAL_RESULT::EXPLORE;
+  if (legacy_fallback_mode_) {
+    return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
+  }
+  const bool spin_budget_exceeded = spin_accumulator_ > ExecutiveConstants::SPIN_BUDGET;
+  const double min_translation = ExecutiveConstants::MIN_TRANSLATION - 1e-3;
+  int recent_candidate = -1;
+  double best_recent_priority = -std::numeric_limits<double>::max();
+  for (const auto& candidate : object_memory_) {
+    if (candidate.failed)
+      continue;
+    if (candidate.target_observation_count <= 0)
+      continue;
+    if ((now - candidate.last_seen_time) > 0.5)
+      continue;
+    double priority = candidate.confidence - candidate.negative_evidence -
+                      computeRevisitPenalty(candidate.position, now) -
+                      computeFailurePenalty(candidate.position);
+    if (priority > best_recent_priority) {
+      best_recent_priority = priority;
+      recent_candidate = candidate.id;
+    }
+  }
+  if (recent_candidate >= 0 && best_recent_priority >= 0.08) {
+    legacy_fallback_mode_ = false;
+    executive_failover_count_ = 0;
+    suspect_candidate_id_ = recent_candidate;
+    transitionExecutiveState(ExecutiveState::SUSPECT, "SEARCH->SUSPECT");
+    return executeSuspectState(now, current_pos, current_yaw, final_res);
+  }
+  if (legacy_fallback_mode_ || executive_failover_count_ >= 3) {
+    legacy_fallback_mode_ = true;
+    return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
+  }
+
+  bool need_new_subgoal = !current_subgoal_.valid || current_subgoal_.type != SubgoalType::FRONTIER ||
+                          distanceToSubgoal(current_subgoal_, current_pos) < 0.35;
+  if (current_subgoal_.valid && subgoal_stall_count_ >= 8) {
+    addFailedSubgoalPenalty(current_subgoal_.position);
+    need_new_subgoal = true;
+    ROS_WARN_THROTTLE(
+        1.0, "[Executive] SEARCH subgoal stalled, reselect frontier/candidate.");
+    if (subgoal_stall_count_ >= 12) {
+      legacy_fallback_mode_ = true;
+      return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
+    }
+  }
+
+  SubgoalDecision decision;
+  if (spin_budget_exceeded) {
+    if (findTranslationSubgoal(current_pos, current_yaw, decision)) {
+      need_new_subgoal = true;
+      ROS_WARN("[Executive] Spin budget exceeded. Force translational subgoal.");
+    }
+    else if (current_subgoal_.valid &&
+             distanceToSubgoal(current_subgoal_, current_pos) >= min_translation) {
+      need_new_subgoal = false;
+      ROS_WARN_THROTTLE(
+          1.0, "[Executive] Keep current translational subgoal under spin budget constraint.");
+    }
+    else {
+      need_new_subgoal = true;
+      ROS_WARN_THROTTLE(1.0,
+          "[Executive] Spin budget exceeded and no direct translation subgoal found. "
+          "Fallback to distant frontier.");
+    }
+  }
+
+  if (need_new_subgoal) {
+    double frontier_min_distance = spin_budget_exceeded ? min_translation : 0.0;
+    if (!decision.valid && !findFrontierSubgoal(current_pos, now, decision, frontier_min_distance)) {
+      legacy_fallback_mode_ = true;
+      return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
+    }
+    startCommitment(now, current_pos, decision);
+  }
+
+  ROS_ASSERT_MSG(current_subgoal_.valid, "SEARCH state requires a valid subgoal.");
+  ROS_ASSERT_MSG(!spin_budget_exceeded || distanceToSubgoal(current_subgoal_, current_pos) >= min_translation,
+      "SEARCH state violated spin budget translational constraint.");
+
+  expl_manager_->ed_->next_pos_ = current_subgoal_.position;
+  expl_manager_->ed_->next_best_path_ = current_subgoal_.path;
+  int action = planActionFromSubgoal(current_subgoal_, current_pos, current_yaw);
+  if (spin_budget_exceeded && (action == ACTION::TURN_LEFT || action == ACTION::TURN_RIGHT)) {
+    ROS_WARN_THROTTLE(1.0,
+        "[Executive] Spin budget exceeded, keep translational subgoal and allow heading alignment.");
+  }
+  return action;
+}
+
+int ExplorationFSM::executeSuspectState(
+    double now, const Vector2d& current_pos, double current_yaw, int& final_res)
+{
+  final_res = FINAL_RESULT::SEARCH_OBJECT;
+  if (suspect_candidate_id_ < 0)
+    suspect_candidate_id_ = selectBestCandidate(now, true);
+  if (suspect_candidate_id_ < 0) {
+    transitionExecutiveState(ExecutiveState::SEARCH, "SUSPECT no candidate");
+    return executeSearchState(now, current_pos, current_yaw, final_res);
+  }
+
+  ObjectCandidate* candidate = getCandidate(suspect_candidate_id_);
+  if (candidate == nullptr || candidate->failed) {
+    transitionExecutiveState(ExecutiveState::SEARCH, "SUSPECT invalid candidate");
+    return executeSearchState(now, current_pos, current_yaw, final_res);
+  }
+
+  if (candidate->last_seen_time > executive_state_enter_time_ + 1e-3) {
+    candidate->confidence = std::min(1.0, candidate->confidence + ExecutiveConstants::ALPHA);
+    legacy_fallback_mode_ = false;
+    executive_failover_count_ = 0;
+    active_candidate_id_ = candidate->id;
+    transitionExecutiveState(ExecutiveState::APPROACH, "SUSPECT confirmed");
+    return executeApproachState(now, current_pos, current_yaw, final_res);
+  }
+
+  if ((now - executive_state_enter_time_) > ExecutiveConstants::T_SUSPECT) {
+    candidate->confidence *= ExecutiveConstants::DECAY_FACTOR;
+    transitionExecutiveState(ExecutiveState::SEARCH, "SUSPECT timeout");
+    return executeSearchState(now, current_pos, current_yaw, final_res);
+  }
+
+  SubgoalDecision decision;
+  if (!findApproachSubgoal(suspect_candidate_id_, current_pos, decision)) {
+    executive_failover_count_++;
+    candidate->failed = true;
+    addFailedSubgoalPenalty(candidate->position);
+    transitionExecutiveState(ExecutiveState::SEARCH, "SUSPECT unreachable");
+    return executeSearchState(now, current_pos, current_yaw, final_res);
+  }
+
+  current_subgoal_ = decision;
+  expl_manager_->ed_->next_pos_ = current_subgoal_.position;
+  expl_manager_->ed_->next_best_path_ = current_subgoal_.path;
+  return planActionFromSubgoal(current_subgoal_, current_pos, current_yaw);
+}
+
+int ExplorationFSM::executeApproachState(
+    double now, const Vector2d& current_pos, double current_yaw, int& final_res)
+{
+  final_res = FINAL_RESULT::SEARCH_OBJECT;
+  ROS_ASSERT_MSG(current_subgoal_.type != SubgoalType::FRONTIER,
+      "APPROACH state must not use frontier planning.");
+
+  if (active_candidate_id_ < 0)
+    active_candidate_id_ = selectBestCandidate(now, false);
+  if (active_candidate_id_ < 0) {
+    transitionExecutiveState(ExecutiveState::FAILOVER, "APPROACH no candidate");
+    return executeFailoverState(now, current_pos, current_yaw, final_res);
+  }
+
+  ObjectCandidate* candidate = getCandidate(active_candidate_id_);
+  if (candidate == nullptr || candidate->failed) {
+    transitionExecutiveState(ExecutiveState::FAILOVER, "APPROACH candidate failed");
+    return executeFailoverState(now, current_pos, current_yaw, final_res);
+  }
+  ROS_ASSERT_MSG(!candidate->failed, "Failed candidate selected in APPROACH.");
+
+  if (approach_recovery_active_) {
+    if (subgoal_stall_count_ < 8) {
+      approach_recovery_active_ = false;
+      approach_recovery_step_ = 0;
+    }
+    else {
+      int recovery_action = runApproachRecovery();
+      if (recovery_action != ACTION::STOP) {
+        return recovery_action;
+      }
+      approach_recovery_active_ = false;
+      approach_recovery_step_ = 0;
+      candidate->failed = true;
+      addFailedSubgoalPenalty(candidate->position);
+      transitionExecutiveState(ExecutiveState::FAILOVER, "APPROACH stalled after recovery");
+      return executeFailoverState(now, current_pos, current_yaw, final_res);
+    }
+  }
+
+  if (subgoal_stall_count_ >= 8) {
+    approach_recovery_active_ = true;
+    approach_recovery_step_ = 0;
+    int recovery_action = runApproachRecovery();
+    if (recovery_action != ACTION::STOP) {
+      return recovery_action;
+    }
+    approach_recovery_active_ = false;
+    approach_recovery_step_ = 0;
+    candidate->failed = true;
+    addFailedSubgoalPenalty(candidate->position);
+    transitionExecutiveState(ExecutiveState::FAILOVER, "APPROACH stalled");
+    return executeFailoverState(now, current_pos, current_yaw, final_res);
+  }
+
+  if ((current_pos - candidate->position).norm() < ExecutiveConstants::VERIFY_RADIUS) {
+    transitionExecutiveState(ExecutiveState::VERIFY, "APPROACH close to candidate");
+    return executeVerifyState(now, current_pos, current_yaw, final_res);
+  }
+
+  bool need_new_subgoal = !current_subgoal_.valid || current_subgoal_.candidate_id != active_candidate_id_ ||
+                          distanceToSubgoal(current_subgoal_, current_pos) < 0.20;
+  if (need_new_subgoal) {
+    SubgoalDecision decision;
+    if (!findApproachSubgoal(active_candidate_id_, current_pos, decision)) {
+      candidate->failed = true;
+      addFailedSubgoalPenalty(candidate->position);
+      transitionExecutiveState(ExecutiveState::FAILOVER, "APPROACH unreachable");
+      return executeFailoverState(now, current_pos, current_yaw, final_res);
+    }
+
+    if (current_subgoal_.valid && current_subgoal_.candidate_id != -1 &&
+        current_subgoal_.candidate_id != decision.candidate_id) {
+      ROS_ASSERT_MSG(commitmentSatisfied(now, current_pos),
+          "Switching candidate before commitment is satisfied.");
+    }
+    startCommitment(now, current_pos, decision);
+  }
+
+  expl_manager_->ed_->next_pos_ = current_subgoal_.position;
+  expl_manager_->ed_->next_best_path_ = current_subgoal_.path;
+  return planActionFromSubgoal(current_subgoal_, current_pos, current_yaw);
+}
+
+int ExplorationFSM::executeVerifyState(
+    double now, const Vector2d& current_pos, double current_yaw, int& final_res)
+{
+  final_res = FINAL_RESULT::SEARCH_OBJECT;
+  ROS_ASSERT_MSG(!called_frontier_planner_, "VERIFY state must not call global frontier planning.");
+
+  ObjectCandidate* candidate = getCandidate(active_candidate_id_);
+  if (candidate == nullptr || candidate->failed) {
+    transitionExecutiveState(ExecutiveState::FAILOVER, "VERIFY candidate missing");
+    return ACTION::STOP;
+  }
+
+  if (hasRecentDetection(active_candidate_id_, now)) {
+    verify_detection_confirmed_ = true;
+    transitionExecutiveState(ExecutiveState::SUCCESS, "VERIFY confirmed");
+    final_res = FINAL_RESULT::REACH_OBJECT;
+    return ACTION::STOP;
+  }
+
+  if (verify_turn_count_ < 8) {
+    verify_turn_count_++;
+    return (verify_turn_count_ % 2 == 0) ? ACTION::TURN_LEFT : ACTION::TURN_RIGHT;
+  }
+
+  candidate->visited = true;
+  candidate->negative_evidence += ExecutiveConstants::BETA;
+  candidate->negative_evidence += ExecutiveConstants::GAMMA;
+  candidate->confidence *= ExecutiveConstants::DECAY_FACTOR;
+  addFailedSubgoalPenalty(candidate->position);
+  transitionExecutiveState(ExecutiveState::FAILOVER, "VERIFY failed");
+  return executeFailoverState(now, current_pos, current_yaw, final_res);
+}
+
+int ExplorationFSM::executeFailoverState(
+    double now, const Vector2d& current_pos, double current_yaw, int& final_res)
+{
+  if (executive_failover_count_ >= 3) {
+    legacy_fallback_mode_ = true;
+    transitionExecutiveState(ExecutiveState::SEARCH, "FAILOVER->SEARCH legacy fallback");
+    return executeSearchState(now, current_pos, current_yaw, final_res);
+  }
+
+  int next_candidate_id = selectBestCandidate(now, false);
+  if (next_candidate_id >= 0) {
+    const auto* candidate = getCandidate(next_candidate_id);
+    ROS_ASSERT_MSG(candidate != nullptr && !candidate->failed,
+        "FAILOVER selected failed candidate.");
+    active_candidate_id_ = next_candidate_id;
+    transitionExecutiveState(ExecutiveState::APPROACH, "FAILOVER->APPROACH");
+    return executeApproachState(now, current_pos, current_yaw, final_res);
+  }
+
+  transitionExecutiveState(ExecutiveState::SEARCH, "FAILOVER->SEARCH");
+  return executeSearchState(now, current_pos, current_yaw, final_res);
+}
+
+int ExplorationFSM::callActionPlanner()
+{
+  frontier_change_flag_ = updateFrontierAndObject();
+  called_frontier_planner_ = false;
+
+  Vector2d current_pos(fd_->start_pt_(0), fd_->start_pt_(1));
+  Vector2d last_pos(fd_->last_start_pos_(0), fd_->last_start_pos_(1));
+  double current_yaw = fd_->start_yaw_(0);
+  double now = ros::Time::now().toSec();
+  int prev_action = fd_->newest_action_;
+
+  updateExplorationMemory(now, current_pos, current_yaw);
+  updateObjectMemory(now);
+
+  int final_res = FINAL_RESULT::EXPLORE;
+  int next_action = ACTION::STOP;
+  switch (executive_state_) {
+    case ExecutiveState::SEARCH:
+      next_action = executeSearchState(now, current_pos, current_yaw, final_res);
+      break;
+    case ExecutiveState::SUSPECT:
+      next_action = executeSuspectState(now, current_pos, current_yaw, final_res);
+      break;
+    case ExecutiveState::APPROACH:
+      next_action = executeApproachState(now, current_pos, current_yaw, final_res);
+      break;
+    case ExecutiveState::VERIFY:
+      next_action = executeVerifyState(now, current_pos, current_yaw, final_res);
+      break;
+    case ExecutiveState::FAILOVER:
+      next_action = executeFailoverState(now, current_pos, current_yaw, final_res);
+      break;
+    case ExecutiveState::SUCCESS:
+      final_res = FINAL_RESULT::REACH_OBJECT;
+      next_action = ACTION::STOP;
+      break;
+  }
+
+  if ((current_pos - last_pos).norm() < FSMConstants::STUCKING_DISTANCE &&
+      prev_action == ACTION::MOVE_FORWARD) {
+    fd_->stucking_action_count_++;
+  }
+  else {
+    fd_->stucking_action_count_ = 0;
+  }
+
+  if (fd_->stucking_action_count_ >= FSMConstants::MAX_STUCKING_COUNT) {
+    final_res = FINAL_RESULT::STUCKING;
+    next_action = ACTION::STOP;
+  }
+
+  fd_->last_start_pos_ = fd_->start_pt_;
+  fd_->newest_action_ = next_action;
+  fd_->final_result_ = final_res;
+  if (current_subgoal_.valid) {
+    fd_->last_next_pos_ = current_subgoal_.position;
+  }
+
+  int expl_res = EXPL_RESULT::EXPLORATION;
+  if (final_res == FINAL_RESULT::NO_FRONTIER)
+    expl_res = EXPL_RESULT::NO_PASSABLE_FRONTIER;
+  else if (final_res == FINAL_RESULT::SEARCH_OBJECT || executive_state_ == ExecutiveState::SUSPECT ||
+           executive_state_ == ExecutiveState::APPROACH || executive_state_ == ExecutiveState::VERIFY ||
+           executive_state_ == ExecutiveState::SUCCESS)
+    expl_res = EXPL_RESULT::SEARCH_BEST_OBJECT;
+  std_msgs::Int32 expl_result_msg;
+  expl_result_msg.data = expl_res;
+  expl_result_pub_.publish(expl_result_msg);
 
   return final_res;
 }

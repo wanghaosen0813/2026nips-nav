@@ -1,0 +1,57 @@
+\appendix
+
+\section{Algorithm Pseudocode}
+\label{app:algorithm}
+
+\begin{algorithm}[h]
+\caption{FSE: per-step decision procedure}
+\label{alg:fse}
+\KwIn{observation $o_t$, pose $\mathbf{x}_t$, current state $q$,
+      memory $(\mathcal{C}, \mathcal{V}, \mathcal{F}_{\text{fail}},
+      \psi, \phi)$}
+\KwOut{action $a_t$, updated state $q'$, updated memory}
+$\mathcal{D}_t \leftarrow \text{Perceive}(o_t)$\;
+\ForEach{$d \in \mathcal{D}_t$}{
+  Update object memory: positive update (Eq.~\ref{eq:pos_update})
+  or create new candidate\;
+}
+\ForEach{$c_i \in \mathcal{C}$ in frustum with no detection}{
+  Apply negative update (Eq.~\ref{eq:neg_update}) if
+  $\|p_t - p_i\| < r_n$\;
+}
+Update $\mathcal{V}$, $\psi$, $\phi$ from $\mathbf{x}_t$\;
+\Switch{$q$}{
+  \Case{\textsc{Search}}{
+    Enforce anti-spin if $\psi > B_\psi \wedge \phi < d_{\min}$\;
+    $\mathbf{s}_t \leftarrow$ best frontier via Eq.~\ref{eq:frontier}\;
+    \lIf{$\exists\, d$ with $\mathrm{conf}(d) \ge \tau_d$}{
+      $q' \leftarrow \textsc{Suspect}$}
+  }
+  \Case{\textsc{Suspect}}{
+    $\mathbf{s}_t \leftarrow$ viewpoint near top candidate\;
+    \lIf{$\hat{c}_{c^*} \ge \tau_c$}{$q' \leftarrow \textsc{Approach}$}
+    \lElseIf{timeout $T_s$}{decay $\hat{c}_{c^*}$;
+      $q' \leftarrow \textsc{Search}$}
+  }
+  \Case{\textsc{Approach}}{
+    $\mathbf{s}_t \leftarrow$ reachable point near $p_{c^*}$\;
+    \lIf{$\|p_t - p_{c^*}\| < r_v$}{$q' \leftarrow \textsc{Verify}$}
+    \lElseIf{unreachable after recovery}{$f_{c^*}\!\leftarrow\!1$;
+      $q' \leftarrow \textsc{Failover}$}
+  }
+  \Case{\textsc{Verify}}{
+    $\mathbf{s}_t \leftarrow$ in-place sweep\;
+    \lIf{$\mathrm{ITM} \ge \tau_v$}{$a_t \leftarrow \textsc{Stop}$;
+      $q' \leftarrow \textsc{Success}$}
+    \lElse{neg.\ update; $v_{c^*}\!\leftarrow\!1$;
+      $q' \leftarrow \textsc{Failover}$}
+  }
+  \Case{\textsc{Failover}}{
+    $c^* \leftarrow \arg\max_{c_j: f_j=0, v_j=0} \pi_j$\;
+    \lIf{$c^*$ exists}{$q' \leftarrow \textsc{Approach}$}
+    \lElse{$q' \leftarrow \textsc{Search}$}
+  }
+}
+$a_t \leftarrow \text{Planner}(\mathbf{s}_t)$\;
+\Return{$a_t$, $q'$, updated memory}
+\end{algorithm}

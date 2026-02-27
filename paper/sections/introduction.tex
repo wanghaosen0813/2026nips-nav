@@ -1,0 +1,82 @@
+\section{Introduction}
+\label{sec:intro}
+
+Consider an embodied agent tasked with finding a \emph{chair} in an unfamiliar
+apartment.
+A modern vision-language model (VLM) correctly detects a chair across the
+room, yet the agent never reaches it: it turns toward the chair, notices a
+slightly higher-scoring frontier to the left, pivots, loses sight of the
+chair, re-detects it, and begins the cycle again.
+After hundreds of steps the episode times out---not because the agent lacked
+the ability to see the chair, but because it lacked the discipline to
+\emph{commit} to reaching it.
+
+This scenario is not contrived.
+Object navigation (ObjectNav)~\citep{batra2020objectnav} has benefited
+enormously from advances in VLM-based
+perception~\citep{khandelwal2022clip,majumdar2022zson,yokoyama2024vlfm,liang2025apexnav},
+which enable zero-shot recognition of novel object categories without
+task-specific training.
+Yet when we examine failure cases of state-of-the-art zero-shot systems, a
+striking pattern emerges: the majority of failures occur \emph{after} the
+target has been detected at least once.
+The bottleneck is not perception---it is the decision layer that translates
+perception into action.
+
+We identify three manifestations of this bottleneck, which together constitute
+what we term the \emph{action consistency gap}:
+(i)~\emph{Subgoal thrashing}---minor fluctuations in detection confidence
+cause the subgoal selector to alternate between frontier exploration and
+candidate pursuit at every step, preventing sustained progress toward either;
+(ii)~\emph{Rotational stagnation}---the agent accumulates angular
+displacement by repeatedly choosing frontiers that require turning but not
+translating, spinning in place without acquiring new information;
+(iii)~\emph{Commitment failure}---the agent begins approaching a detected
+target but abandons it before close-range verification, only to return to the
+same location later and waste precious navigation budget.
+These failure modes share a structural cause: current decision layers treat
+each time step as an independent scoring problem, maintaining no memory of
+past evidence and assuming no obligation to honour prior choices.
+Improving the underlying detectors or language models---however
+valuable---cannot close this gap, because the problem lies not in what the
+agent perceives but in how it acts on its perceptions.
+
+In this work, we propose the \textbf{Finite-State Executive} (FSE), a
+lightweight, training-free decision layer that sits between VLM-based
+perception and the low-level planner, modifying neither.
+The central insight is borrowed from how structured decision-making works in
+classical AI~\citep{ghallab2004planning}: rather than re-optimising the
+subgoal from scratch at every step, the agent should progress through a
+sequence of deliberate phases, each with explicit entry and exit conditions.
+FSE realises this idea through three interlocking mechanisms.
+First, an \emph{evidence memory} tracks every candidate target and
+accumulates both positive detections and negative observations (the absence of
+a detection where one was expected), yielding a temporally grounded belief
+about each candidate.
+Second, a \emph{six-state machine} separates exploration from pursuit and
+verification, ensuring that once the agent commits to a target it does not
+revert to exploration until a formal exit criterion is met.
+Third, \emph{anti-spin and fallback controls} convert rotational stagnation
+into forward progress and provide deterministic recovery when the primary
+policy stalls.
+
+The contributions of this paper are:
+\begin{itemize}[leftmargin=*,topsep=2pt,itemsep=1pt]
+  \item We introduce \textbf{FSE}, a training-free executive layer that
+        decouples semantic evidence from navigation decisions, improving
+        action consistency in zero-shot ObjectNav without modifying
+        perception or low-level planning.
+  \item We design an \textbf{evidence memory} that accumulates positive and
+        negative observations over time and assigns temporally decayed
+        priority to each candidate, enabling the agent to reason about
+        target likelihood across the full episode.
+  \item We propose \textbf{commitment and anti-spin rules} that bind the
+        agent to a chosen subgoal for a minimum duration and distance,
+        and that convert excessive rotation into forward exploration.
+  \item We provide a \textbf{deterministic fallback} that detects stall
+        conditions and triggers a stable recovery path, improving
+        robustness without stochastic behaviour.
+\end{itemize}
+On the HM3Dv2 ObjectNav benchmark, FSE consistently improves success rate,
+SPL, and Soft-SPL over a strong VLM-based baseline while halving average
+episode length.

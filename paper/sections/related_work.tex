@@ -1,0 +1,62 @@
+\section{Related Work}
+\label{sec:related}
+
+Our work sits at the intersection of object navigation, zero-shot VLM-based
+systems, and decision consistency.
+Below we review each thread and highlight the gap that FSE addresses.
+
+\paragraph{Learning-based object navigation.}
+\citet{batra2020objectnav} formalised ObjectNav as a standard benchmark,
+spurring a wave of deep-RL
+solutions~\citep{wijmans2020ddppo,chaplot2020sem}.
+While these methods showed that data-driven agents can learn to navigate
+complex scenes, they require millions of frames of task-specific training and
+generalise poorly to novel object categories.
+Modular approaches such as SemExp~\citep{chaplot2020sem} and
+PONI~\citep{ramakrishnan2022poni} mitigated the generalisation issue by
+combining learned components with explicit semantic maps, and demonstration-
+based methods~\citep{ramrakhya2022habitatweb,yadav2023ovrl} further narrowed
+the gap.
+All of these systems, however, rely on trained policies and thus cannot be
+applied to truly open-vocabulary settings without additional fine-tuning.
+
+\paragraph{Zero-shot and VLM-based navigation.}
+A growing body of work replaces trained policies with frozen vision-language
+representations.
+EmbCLIP~\citep{khandelwal2022clip} and ZSON~\citep{majumdar2022zson}
+pioneered this direction by embedding goals and observations into a shared
+CLIP space.
+Subsequent systems enriched the zero-shot paradigm with language-driven
+frontier scoring~\citep{yokoyama2024vlfm}, commonsense priors from large
+language models~\citep{yu2023l3mvn,shah2022lmnav}, and multi-VLM
+pipelines~\citep{liang2025apexnav}.
+COWS on PASTURE~\citep{gadre2023cows} provided a sobering evaluation,
+showing that strong vision-language alignment is necessary but not sufficient
+for reliable navigation.
+Our work inherits the perception pipeline of
+ApexNav~\citep{liang2025apexnav}---the current strongest multi-VLM
+baseline---but targets the complementary problem of \emph{how the agent acts
+on} the evidence these models produce.
+
+\paragraph{Frontier exploration and its limits.}
+Classical frontier exploration~\citep{yamauchi1997frontier} drives the agent
+toward the boundary between mapped and unmapped space.
+Modern ObjectNav systems augment frontier scoring with semantic
+signals~\citep{chaplot2020sem,yokoyama2024vlfm}, yet the score is recomputed
+independently at each step.
+This memoryless re-ranking is a direct source of subgoal thrashing: a
+frontier that was best at step $t$ may be displaced at step $t{+}1$ by a
+marginally higher-scoring alternative, causing the agent to oscillate.
+FSE resolves this by confining frontier exploration to the \textsc{Search}
+state and suspending it entirely once a candidate target is confirmed.
+
+\paragraph{Decision consistency in navigation.}
+Structured commitment is a central concept in classical
+planning~\citep{ghallab2004planning}, yet it has been largely absent from
+modern navigation systems.
+Existing zero-shot methods~\citep{yokoyama2024vlfm,yu2023l3mvn} include
+ad-hoc stopping rules but lack formal commitment to intermediate subgoals,
+negative-evidence modelling, or structured failure recovery.
+FSE addresses all three through a finite-state machine with explicit
+commitment constraints and an evidence memory that distinguishes confirmed,
+suspected, and refuted targets.
