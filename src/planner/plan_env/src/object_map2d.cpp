@@ -44,6 +44,11 @@ ObjectMap2D::ObjectMap2D(SDFMap2D* sdf_map, ros::NodeHandle& nh)
 
   // Set point cloud processing parameters
   leaf_size_ = 0.1f;  // Voxel grid leaf size for downsampling
+  max_detected_cloud_points_ = 12000;
+  max_merged_cloud_points_ = 20000;
+  max_cluster_cells_ = 6000;
+  max_good_cells_ = 1500;
+  max_over_depth_points_ = 8000;
 }
 
 void ObjectMap2D::setConfidenceThreshold(double val)
@@ -67,6 +72,8 @@ void ObjectMap2D::inputObservationObjectsCloud(
     const vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>> observation_clouds,
     const double& itm_score)
 {
+  if (objects_.empty())
+    return;
   // Only process observations in fusion mode with observation enabled
   if (fusion_type_ != 1 || !use_observation_)
     return;
@@ -130,6 +137,13 @@ void ObjectMap2D::inputObservationObjectsCloud(
 int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object)
 {
   auto object_cloud = detected_object.cloud;
+  if (!object_cloud)
+    return -1;
+  const int label = detected_object.label;
+  if (label < 0 || label >= 5) {
+    ROS_WARN("[ObjectMap2D] Skip search for out-of-range label=%d", label);
+    return -1;
+  }
 
   // Initialize clustering analysis variables
   int point_num = object_cloud->points.size();
@@ -138,12 +152,17 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
   vector<char> flag_2d(sdf_map_->getVoxelNum(), 0);  // Duplicate point prevention
 
   // Process each point in the detected object cloud
-  for (int i = 0; i < point_num; i++) {
+  const int point_step = std::max(1, static_cast<int>(std::ceil(double(point_num) / double(max_detected_cloud_points_))));
+  for (int i = 0; i < point_num; i += point_step) {
     Eigen::Vector2i idx;
     Eigen::Vector2d pt_w;
     pt_w << object_cloud->points[i].x, object_cloud->points[i].y;
     sdf_map_->posToIndex(pt_w, idx);
+    if (!sdf_map_->isInMap(idx))
+      continue;
     int adr = sdf_map_->toAddress(idx);
+    if (adr < 0 || adr >= static_cast<int>(flag_2d.size()))
+      continue;
 
     // Skip duplicate grid cells
     if (flag_2d[adr] == 1)
@@ -174,7 +193,11 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
 
     // Check neighbors for existing object associations
     for (auto nbr : nbrs) {
+      if (!sdf_map_->isInMap(nbr))
+        continue;
       int nbr_adr = sdf_map_->toAddress(nbr);
+      if (nbr_adr < 0 || nbr_adr >= static_cast<int>(object_indexs_.size()))
+        continue;
       if (object_indexs_[nbr_adr] != -1) {
         // Found existing object cluster - use first match
         // TODO: Implement multi-object merging for complex scenarios
@@ -184,11 +207,19 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
     }
   }
 
+  if (!object_cloud || object_cloud->points.empty()) {
+    return -1;
+  }
+
   // Apply voxel grid filtering to reduce point cloud density
   pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
   voxel_filter.setInputCloud(object_cloud);
   voxel_filter.setLeafSize(leaf_size_, leaf_size_, leaf_size_);
   voxel_filter.filter(*detected_object.cloud);
+
+  if (!detected_object.cloud || detected_object.cloud->points.empty()) {
+    return -1;
+  }
 
   // Either merge with existing cluster or create new one
   if (obj_idx != -1) {
@@ -240,6 +271,10 @@ void ObjectMap2D::createNewObjectCluster(
   // Initialize new object cluster with unique ID
   ObjectCluster obj;
   obj.id_ = (int)objects_.size();
+  if (label < 0 || label >= static_cast<int>(obj.clouds_.size())) {
+    ROS_WARN("[ObjectMap2D] Skip new cluster for out-of-range label=%d", label);
+    return;
+  }
   obj.max_seen_count_ = 0;
   obj.good_cells_.clear();
   obj.seen_counts_.clear();
@@ -249,6 +284,8 @@ void ObjectMap2D::createNewObjectCluster(
   std::vector<Eigen::Vector2d> real_new_cells;
   for (auto cell : cells) {
     int adr = toAdr(cell);
+    if (adr < 0 || adr >= static_cast<int>(object_indexs_.size()))
+      continue;
     object_indexs_[adr] = obj.id_;  // Associate grid cell with object
     obj.visited_[adr] = 1;
 
@@ -277,7 +314,22 @@ void ObjectMap2D::createNewObjectCluster(
 
   // Initialize point cloud storage for the detected label
   obj.clouds_[label].reset(new pcl::PointCloud<pcl::PointXYZ>());
-  *obj.clouds_[label] = *detected_object.cloud;
+  if (detected_object.cloud->points.size() > max_detected_cloud_points_) {
+    const size_t stride = std::max<size_t>(1, detected_object.cloud->points.size() / max_detected_cloud_points_);
+    obj.clouds_[label]->points.reserve(max_detected_cloud_points_);
+    for (size_t idx = 0; idx < detected_object.cloud->points.size(); idx += stride) {
+      obj.clouds_[label]->points.push_back(detected_object.cloud->points[idx]);
+      if (obj.clouds_[label]->points.size() >= max_detected_cloud_points_)
+        break;
+    }
+  } else {
+    *obj.clouds_[label] = *detected_object.cloud;
+  }
+  if (obj.clouds_[label]->points.empty()) {
+    objects_.push_back(obj);
+    printFusionInfo(obj, label, "[New Object Cluster Empty Cloud]");
+    return;
+  }
 
   // Compute 3D bounding box from point cloud
   obj.box_max3d_ = Vector3d(obj.clouds_[label]->points[0].x, obj.clouds_[label]->points[0].y,
@@ -306,15 +358,27 @@ void ObjectMap2D::createNewObjectCluster(
 void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     const std::vector<Eigen::Vector2d>& new_cells, const DetectedObject& detected_object)
 {
-  int label = detected_object.label;
-  const auto last_objects = objects_;
-
+  if (merged_object_id < 0 || merged_object_id >= static_cast<int>(objects_.size()))
+    return;
   ObjectCluster& merged_object = objects_[merged_object_id];
+  int label = detected_object.label;
+  if (label < 0 || label >= static_cast<int>(merged_object.clouds_.size())) {
+    ROS_WARN("[ObjectMap2D] Skip merge for out-of-range label=%d cluster=%d", label, merged_object_id);
+    return;
+  }
+  const bool has_prev_label = merged_object.observation_nums_[label] > 0 &&
+                              static_cast<bool>(merged_object.clouds_[label]) &&
+                              !merged_object.clouds_[label]->points.empty();
+  const int last_total = has_prev_label ? merged_object.clouds_[label]->points.size() : 0;
+  const double last_total_confidence = has_prev_label ? merged_object.confidence_scores_[label] : 0.0;
+
   std::vector<Eigen::Vector2d> real_new_cells;
 
   // Process new spatial cells for integration
   for (auto new_cell : new_cells) {
     int adr = toAdr(new_cell);
+    if (adr < 0 || adr >= static_cast<int>(object_indexs_.size()))
+      continue;
     object_indexs_[adr] = merged_object_id;  // Associate with this object cluster
 
     // Add only genuinely new cells to avoid duplicates
@@ -336,19 +400,30 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     }
   }
 
-  // Extend cluster's spatial coverage
+  // Extend cluster's spatial coverage with a hard cap to avoid pathological growth.
+  if (merged_object.cells_.size() + real_new_cells.size() > max_cluster_cells_) {
+    const size_t available = merged_object.cells_.size() < max_cluster_cells_
+                                 ? (max_cluster_cells_ - merged_object.cells_.size())
+                                 : 0;
+    if (available < real_new_cells.size()) {
+      real_new_cells.resize(available);
+    }
+  }
   merged_object.cells_.insert(
       merged_object.cells_.end(), real_new_cells.begin(), real_new_cells.end());
 
   // Update high-confidence cell tracking for label 0
   if (label == 0) {
     merged_object.good_cells_.clear();
+    merged_object.good_cells_.reserve(std::min(merged_object.cells_.size(), max_good_cells_));
     for (auto cell : merged_object.cells_) {
       int adr = toAdr(cell);
       if (merged_object.seen_counts_.count(adr)) {
         // Cells with sufficient observations are considered "good"
-        if (merged_object.seen_counts_[adr] >= min(4, merged_object.max_seen_count_))
-          merged_object.good_cells_.push_back(cell);
+        if (merged_object.seen_counts_[adr] >= min(4, merged_object.max_seen_count_)) {
+          if (merged_object.good_cells_.size() < max_good_cells_)
+            merged_object.good_cells_.push_back(cell);
+        }
       }
     }
     ROS_ERROR("merged_object good cells size = %ld", merged_object.good_cells_.size());
@@ -380,8 +455,22 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
   else {
     // Merge with existing observations using point cloud fusion
     pcl::PointCloud<pcl::PointXYZ>::Ptr merged_cloud(new pcl::PointCloud<pcl::PointXYZ>());
-    *merged_cloud = *(merged_object.clouds_[label]);  // Copy existing cloud
-    *merged_cloud += *(detected_object.cloud);        // Add new observations
+    merged_cloud->points.reserve(max_merged_cloud_points_);
+
+    auto append_capped = [&](const pcl::PointCloud<pcl::PointXYZ>::Ptr& src) {
+      if (!src || src->points.empty() || merged_cloud->points.size() >= max_merged_cloud_points_)
+        return;
+      const size_t remaining = max_merged_cloud_points_ - merged_cloud->points.size();
+      const size_t stride = std::max<size_t>(1, src->points.size() / std::max<size_t>(remaining, 1));
+      for (size_t idx = 0; idx < src->points.size(); idx += stride) {
+        merged_cloud->points.push_back(src->points[idx]);
+        if (merged_cloud->points.size() >= max_merged_cloud_points_)
+          break;
+      }
+    };
+
+    append_capped(merged_object.clouds_[label]);
+    append_capped(detected_object.cloud);
 
     // Apply voxel grid downsampling to manage point cloud size
     pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
@@ -391,6 +480,9 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     merged_object.clouds_[label] = merged_cloud;
 
     // Update 3D bounding box from merged point cloud
+    if (merged_object.clouds_[label]->points.empty()) {
+      return;
+    }
     merged_object.box_max3d_ = Vector3d(merged_object.clouds_[label]->points[0].x,
         merged_object.clouds_[label]->points[0].y, merged_object.clouds_[label]->points[0].z);
     merged_object.box_min3d_ = Vector3d(merged_object.clouds_[label]->points[0].x,
@@ -409,8 +501,6 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
     merged_object.observation_cloud_sums_[label] += detected_object.cloud->points.size();
 
     // Prepare confidence fusion parameters
-    int last_total = last_objects[merged_object_id].clouds_[label]->points.size();
-    double last_total_confidence = last_objects[merged_object_id].confidence_scores_[label];
     int now_observation = detected_object.cloud->points.size();
     double now_confidence = detected_object.score;
     int now_total = merged_object.clouds_[label]->points.size();

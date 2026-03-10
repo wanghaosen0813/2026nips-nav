@@ -7,6 +7,7 @@
 // Standard C++ libraries
 #include <memory>
 #include <string>
+#include <array>
 #include <unordered_map>
 #include <vector>
 
@@ -66,22 +67,22 @@ constexpr double ROBOT_RADIUS = 0.18;
 }  // namespace FSMConstants
 
 namespace ExecutiveConstants {
-constexpr double SPIN_BUDGET = 6.0;
-constexpr double T_COMMIT = 3.0;
-constexpr double D_COMMIT = 0.8;
-constexpr double T_SUSPECT = 4.0;
-constexpr double VERIFY_RADIUS = 0.6;
-constexpr double MIN_TRANSLATION = 0.5;
+constexpr double SPIN_BUDGET = 8.0;
+constexpr double T_COMMIT = 2.0;
+constexpr double D_COMMIT = 0.5;
+constexpr double T_SUSPECT = 6.0;
+constexpr double VERIFY_RADIUS = 0.8;
+constexpr double MIN_TRANSLATION = 0.3;
 
-constexpr double ALPHA = 0.15;
-constexpr double BETA = 0.3;
-constexpr double GAMMA = 0.5;
-constexpr double DECAY_FACTOR = 0.7;
+constexpr double ALPHA = 0.20;
+constexpr double BETA = 0.2;
+constexpr double GAMMA = 0.3;
+constexpr double DECAY_FACTOR = 0.8;
 
-constexpr double CANDIDATE_MERGE_RADIUS = 0.5;
-constexpr double REVISIT_PENALTY_K = 1.0;
-constexpr double REVISIT_PENALTY_TAU = 20.0;
-constexpr double FAILURE_PENALTY_INC = 1.0;
+constexpr double CANDIDATE_MERGE_RADIUS = 0.6;
+constexpr double REVISIT_PENALTY_K = 0.5;
+constexpr double REVISIT_PENALTY_TAU = 30.0;
+constexpr double FAILURE_PENALTY_INC = 0.5;
 }  // namespace ExecutiveConstants
 
 class FastPlannerManager;
@@ -117,6 +118,113 @@ struct SubgoalDecision {
   bool valid = false;
 };
 
+struct AdaptiveParams {
+  // Stucking detection
+  double stucking_distance = FSMConstants::STUCKING_DISTANCE;
+  int max_stucking_count = FSMConstants::MAX_STUCKING_COUNT;
+  int max_stucking_next_pos_count = FSMConstants::MAX_STUCKING_NEXT_POS_COUNT;
+
+  // Navigation distances
+  double local_distance = FSMConstants::LOCAL_DISTANCE;
+  double force_dormant_distance = FSMConstants::FORCE_DORMANT_DISTANCE;
+  double verify_radius = ExecutiveConstants::VERIFY_RADIUS;
+  double subgoal_stall_distance = 0.35;
+
+  // Time windows
+  double t_suspect = ExecutiveConstants::T_SUSPECT;
+  double recent_detection_window = 3.0;
+  double candidate_freshness = 2.0;
+
+  // Executive transition pacing (step-based)
+  int search_force_suspect_step = 1200;
+  int search_late_candidate_step = 1500;
+  int approach_force_verify_step = 34;
+  double approach_verify_extra_radius = 0.15;
+
+  // Stall thresholds
+  int search_stall_reselect_count = 6;
+  int search_stall_legacy_count = 10;
+  int approach_stall_trigger_count = 7;
+  int approach_recovery_clear_count = 5;
+
+  // VERIFY thresholds
+  int verify_turn_limit = 10;
+  double verify_detect_delay = 0.5;
+  double verify_confirm_confidence = 0.38;
+  int verify_confirm_obs = 3;
+  double verify_itm_gate_floor = 0.18;
+
+  // Late stop thresholds
+  int late_stop_min_step = 520;
+  double late_stop_extra_radius = 0.10;
+  double late_stop_confidence = 0.45;
+  int late_stop_obs = 3;
+  double late_stop_itm_margin = 0.0;
+
+  // Diagnostics
+  int state_diag_log_interval_steps = 80;
+  int state_diag_warn_state_steps = 60;
+
+  // Search parameters
+  double astar_step = 0.25;
+  double astar_tolerance = 0.01;
+  double candidate_merge_radius = ExecutiveConstants::CANDIDATE_MERGE_RADIUS;
+
+  // Confidence and thresholds
+  double confidence_threshold = 0.15;
+  double confidence_boost = 0.08;
+
+  // Adaptive runtime parameters
+  int anti_spin_threshold = 6;
+  int legacy_to_executive_steps = 1200;
+  double semantic_weight = 50.0;
+
+  // Scene features
+  double map_diagonal = 20.0;
+  double resolution = 0.05;
+  bool params_computed = false;
+};
+
+struct EpisodeStateDiagnostics {
+  std::array<int, 6> state_steps = {0, 0, 0, 0, 0, 0};
+  std::array<int, 6> state_entries = {0, 0, 0, 0, 0, 0};
+  void reset() {
+    state_steps.fill(0);
+    state_entries.fill(0);
+  }
+};
+
+struct EpisodeHistory {
+  int escape_attempts = 0;
+  int frontier_switches = 0;
+  double total_distance = 0.0;
+  Vector2d last_position = Vector2d::Zero();
+  int step_count = 0;
+  int consecutive_turn_count = 0;
+  void reset() {
+    escape_attempts = 0;
+    frontier_switches = 0;
+    total_distance = 0.0;
+    last_position = Vector2d::Zero();
+    step_count = 0;
+    consecutive_turn_count = 0;
+  }
+};
+
+struct DetectionStats {
+  int total_approaches = 0;
+  int successful_verifies = 0;
+  double adaptive_threshold = 0.15;
+  void update(bool success) {
+    total_approaches++;
+    if (success) successful_verifies++;
+    if (total_approaches > 0) {
+      double success_rate = static_cast<double>(successful_verifies) / total_approaches;
+      adaptive_threshold = 0.10 + 0.15 * (1.0 - success_rate);
+    }
+  }
+};
+
 class ExplorationFSM {
 private:
   /* Planning Utils */
@@ -133,6 +241,7 @@ private:
   ros::NodeHandle node_;
   ros::Timer exec_timer_, vis_timer_, frontier_timer_;
   ros::Subscriber trigger_sub_, odom_sub_, habitat_state_sub_, confidence_threshold_sub_;
+  ros::Subscriber itm_score_sub_;
   ros::Publisher action_pub_, ros_state_pub_, expl_state_pub_, expl_result_pub_;
   ros::Publisher robot_marker_pub_;
 
@@ -164,6 +273,16 @@ private:
   Vector2d current_subgoal_start_pose_;
   bool called_frontier_planner_;
 
+  /* Adaptive Parameters */
+  AdaptiveParams adaptive_params_;
+  EpisodeHistory episode_history_;
+  std::unordered_map<std::string, DetectionStats> detection_stats_;
+  std::string current_target_label_;
+  double latest_itm_score_ = 0.0;
+  double itm_confirm_threshold_ = 0.18;
+  EpisodeStateDiagnostics state_diag_;
+  int executive_state_enter_step_ = 0;
+
   /* Action Planner */
   int callActionPlanner();
   int planNextBestAction(Vector2d current_pos, double current_yaw, const vector<Vector2d>& path,
@@ -180,6 +299,11 @@ private:
   /* Helper functions */
   bool updateFrontierAndObject();
   void resetExecutiveMemory();
+  void loadExecutiveRosParams();
+  void computeAdaptiveParams();
+  void logStateDurationDiagnostics(const string& tag) const;
+  void updateEpisodeHistory(const Vector2d& current_pos);
+  void recordDetectionResult(bool success);
   void transitionExecutiveState(ExecutiveState new_state, const string& reason);
   void updateExplorationMemory(double now, const Vector2d& current_pos, double current_yaw);
   void updateObjectMemory(double now);
@@ -225,6 +349,7 @@ private:
   void odometryCallback(const nav_msgs::OdometryConstPtr& msg);
   void habitatStateCallback(const std_msgs::Int32ConstPtr& msg);
   void confidenceThresholdCallback(const std_msgs::Float64ConstPtr& msg);
+  void itmScoreCallback(const std_msgs::Float64ConstPtr& msg);
 
 public:
   ExplorationFSM() = default;

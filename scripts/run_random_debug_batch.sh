@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+DATASET="$1"
+MASTER_PORT="$2"
+CUDA_DEVICE="$3"
+OUTPUT_ROOT="$4"
+SUMMARY_CSV="$5"
+shift 5
+EPISODES=("$@")
+
+ROOT_DIR="/dev_vepfs/fly/zy/ApexNav"
+PYTHON_BIN="/dev_vepfs/fly/zy/conda_envs/apexnav-ori-clean/bin/python"
+LOG_DIR="${OUTPUT_ROOT}/logs"
+mkdir -p "$LOG_DIR"
+mkdir -p "$(dirname "$SUMMARY_CSV")"
+
+export NO_PROXY="127.0.0.1,localhost"
+export no_proxy="127.0.0.1,localhost"
+export ROS_MASTER_URI="http://127.0.0.1:${MASTER_PORT}"
+
+if [ ! -f "$SUMMARY_CSV" ]; then
+  echo 'dataset,test_epi_num,exit_code,result_text,success,count_steps,distance_to_goal,episode_id,label' > "$SUMMARY_CSV"
+fi
+
+stop_stack() {
+  pkill -f "roscore -p ${MASTER_PORT}" >/dev/null 2>&1 || true
+  pkill -f "ROS_MASTER_URI=http://127.0.0.1:${MASTER_PORT}" >/dev/null 2>&1 || true
+}
+
+start_stack() {
+  stop_stack
+  mkdir -p "$LOG_DIR"
+
+  setsid -f env -u LD_LIBRARY_PATH -u PYTHONPATH \
+    PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    ROS_MASTER_URI="$ROS_MASTER_URI" \
+    NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
+    bash -lc "source /opt/ros/noetic/setup.bash && roscore -p ${MASTER_PORT}" \
+    >"$LOG_DIR/roscore.log" 2>&1
+
+  for _ in {1..30}; do
+    if env -u LD_LIBRARY_PATH -u PYTHONPATH \
+      PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      ROS_MASTER_URI="$ROS_MASTER_URI" \
+      NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
+      bash -lc 'source /opt/ros/noetic/setup.bash >/dev/null 2>&1 && rosparam list >/dev/null 2>&1'; then
+      break
+    fi
+    sleep 1
+  done
+
+  setsid -f env -u LD_LIBRARY_PATH -u PYTHONPATH \
+    PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    ROS_MASTER_URI="$ROS_MASTER_URI" \
+    NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
+    bash -lc "cd $ROOT_DIR && source /opt/ros/noetic/setup.bash && source devel/setup.bash && roslaunch --wait exploration_manager exploration.launch" \
+    >"$LOG_DIR/planner.log" 2>&1
+
+  for _ in {1..60}; do
+    if env -u LD_LIBRARY_PATH -u PYTHONPATH \
+      PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      ROS_MASTER_URI="$ROS_MASTER_URI" \
+      NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
+      bash -lc 'source /opt/ros/noetic/setup.bash >/dev/null 2>&1 && rosnode list 2>/dev/null | grep -q /exploration_node'; then
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "[STACK] failed to start planner on ${ROS_MASTER_URI}" >&2
+  return 1
+}
+
+ensure_stack() {
+  if env -u LD_LIBRARY_PATH -u PYTHONPATH \
+    PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    ROS_MASTER_URI="$ROS_MASTER_URI" \
+    NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
+    bash -lc 'source /opt/ros/noetic/setup.bash >/dev/null 2>&1 && rosnode list 2>/dev/null | grep -q /exploration_node'; then
+    return 0
+  fi
+  echo "[STACK] restarting ${DATASET} stack on ${ROS_MASTER_URI}" >&2
+  start_stack
+}
+
+run_case() {
+  local test_idx="$1"
+  local case_dir="${OUTPUT_ROOT}/ep_${test_idx}"
+  local case_log="${LOG_DIR}/ep_${test_idx}.log"
+  rm -rf "$case_dir"
+  mkdir -p "$case_dir"
+
+  ensure_stack
+
+  set +e
+  env \
+    PATH="/dev_vepfs/fly/zy/conda_envs/apexnav-ori-clean/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LD_LIBRARY_PATH="/dev_vepfs/fly/zy/conda_envs/apexnav-ori-clean/lib:/usr/local/nccl-rdma-sharp-plugins/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64" \
+    CUDA_VISIBLE_DEVICES="$CUDA_DEVICE" \
+    NO_PROXY="$NO_PROXY" \
+    no_proxy="$no_proxy" \
+    ROS_MASTER_URI="$ROS_MASTER_URI" \
+    bash -lc "cd $ROOT_DIR && source /opt/ros/noetic/setup.bash && source devel/setup.bash && timeout 240s $PYTHON_BIN -u $ROOT_DIR/habitat_evaluation.py --dataset $DATASET test_epi_num=$test_idx ++video_output_path=$case_dir need_video=false" >"$case_log" 2>&1
+  local rc=$?
+  set -e
+
+  local result_text="missing_result"
+  local success=""
+  local count_steps=""
+  local distance_to_goal=""
+  local episode_id=""
+  local label=""
+
+  if [ -f "$case_dir/episode_metrics.csv" ]; then
+    local last_line
+    last_line=$(tail -n 1 "$case_dir/episode_metrics.csv")
+    IFS=',' read -r _scene episode_id label result_text success _spl _soft distance_to_goal _reward _pass _near count_steps _max _time <<< "$last_line"
+  fi
+
+  echo "${DATASET},${test_idx},${rc},${result_text},${success},${count_steps},${distance_to_goal},${episode_id},${label}" >> "$SUMMARY_CSV"
+  echo "[CASE] dataset=${DATASET} test_epi_num=${test_idx} rc=${rc} result=${result_text} success=${success} steps=${count_steps} goal_dist=${distance_to_goal}"
+}
+
+start_stack
+for test_idx in "${EPISODES[@]}"; do
+  run_case "$test_idx"
+  sleep 2
+done
+
+echo "[DONE] ${DATASET} batch finished. Summary: ${SUMMARY_CSV}"

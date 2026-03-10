@@ -190,23 +190,43 @@ void MapROS::detectedObjectCloudCallback(const plan_env::MultipleMasksWithConfid
     // Filter out points beyond sensor accuracy range (>5m depth is unreliable)
     PointCloud3D::Ptr tmp_object_cloud(new PointCloud3D());
     PointCloud3D::Ptr over_depth_object_cloud(new PointCloud3D());
+    const size_t max_detected_cloud_points = 12000;
+    const size_t max_over_depth_points = 8000;
     for (auto object_pt : single_object_cloud->points) {
       Eigen::Vector3d object_pt3d = Eigen::Vector3d(object_pt.x, object_pt.y, object_pt.z);
       if ((object_pt3d - camera_pos_).norm() > depth_filter_maxdist_ - 0.10) {
         // Store over-depth points for target objects (label == 0) for tracking consistency
-        if (label == 0)
+        if (label == 0 && over_depth_object_cloud->points.size() < max_over_depth_points)
           over_depth_object_cloud->points.push_back(object_pt);
         continue;
       }
       tmp_object_cloud->points.push_back(object_pt);
     }
     single_object_cloud = tmp_object_cloud;
+    if (single_object_cloud->points.size() > max_detected_cloud_points) {
+      PointCloud3D::Ptr capped_cloud(new PointCloud3D());
+      const size_t stride = std::max<size_t>(1, single_object_cloud->points.size() / max_detected_cloud_points);
+      capped_cloud->points.reserve(max_detected_cloud_points);
+      for (size_t idx = 0; idx < single_object_cloud->points.size(); idx += stride) {
+        capped_cloud->points.push_back(single_object_cloud->points[idx]);
+        if (capped_cloud->points.size() >= max_detected_cloud_points)
+          break;
+      }
+      single_object_cloud = capped_cloud;
+    }
 
     // Skip objects that are entirely beyond valid depth range
     if (single_object_cloud->points.empty()) {
       if (!over_depth_object_cloud->points.empty()) {
         ROS_ERROR("Have all over depth object cloud!!!!");
-        *map_->object_map2d_->over_depth_object_cloud_ += *over_depth_object_cloud;
+        if (map_->object_map2d_->over_depth_object_cloud_->points.size() < max_over_depth_points) {
+          const size_t remain = max_over_depth_points - map_->object_map2d_->over_depth_object_cloud_->points.size();
+          const size_t copy_num = std::min(remain, over_depth_object_cloud->points.size());
+          map_->object_map2d_->over_depth_object_cloud_->points.insert(
+              map_->object_map2d_->over_depth_object_cloud_->points.end(),
+              over_depth_object_cloud->points.begin(),
+              over_depth_object_cloud->points.begin() + copy_num);
+        }
       }
       continue;
     }

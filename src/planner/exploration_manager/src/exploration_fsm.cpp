@@ -8,6 +8,13 @@
 #include <limits>
 
 namespace apexnav_planner {
+namespace {
+inline int executiveStateToIdx(ExecutiveState state)
+{
+  return static_cast<int>(state);
+}
+}  // namespace
+
 void ExplorationFSM::init(ros::NodeHandle& nh)
 {
   nh_ = nh;
@@ -22,6 +29,7 @@ void ExplorationFSM::init(ros::NodeHandle& nh)
 
   state_ = ROS_STATE::INIT;
   resetExecutiveMemory();
+  loadExecutiveRosParams();
 
   /* ROS Timer */
   exec_timer_ = nh.createTimer(
@@ -36,6 +44,7 @@ void ExplorationFSM::init(ros::NodeHandle& nh)
       nh.subscribe("/habitat/state", 10, &ExplorationFSM::habitatStateCallback, this);
   confidence_threshold_sub_ = node_.subscribe(
       "/detector/confidence_threshold", 10, &ExplorationFSM::confidenceThresholdCallback, this);
+    itm_score_sub_ = nh.subscribe("/blip2/cosine_score", 10, &ExplorationFSM::itmScoreCallback, this);
 
   /* ROS Publisher */
   ros_state_pub_ = nh.advertise<std_msgs::Int32>("/ros/state", 10);
@@ -144,6 +153,7 @@ void ExplorationFSM::resetExecutiveMemory()
 {
   executive_state_ = ExecutiveState::SEARCH;
   executive_state_enter_time_ = ros::Time::now().toSec();
+  executive_state_enter_step_ = 0;
   next_candidate_id_ = 0;
   suspect_candidate_id_ = -1;
   active_candidate_id_ = -1;
@@ -167,6 +177,200 @@ void ExplorationFSM::resetExecutiveMemory()
   current_subgoal_start_time_ = -1.0;
   current_subgoal_start_pose_ = Vector2d::Zero();
   called_frontier_planner_ = false;
+
+  episode_history_.reset();
+  state_diag_.reset();
+  state_diag_.state_entries[executiveStateToIdx(executive_state_)] = 1;
+  adaptive_params_.params_computed = false;
+  latest_itm_score_ = 0.0;
+}
+
+void ExplorationFSM::loadExecutiveRosParams()
+{
+  nh_.param("executive/itm_confirm_threshold", itm_confirm_threshold_, itm_confirm_threshold_);
+
+  nh_.param("executive/search_force_suspect_step", adaptive_params_.search_force_suspect_step,
+      adaptive_params_.search_force_suspect_step);
+  nh_.param("executive/search_late_candidate_step", adaptive_params_.search_late_candidate_step,
+      adaptive_params_.search_late_candidate_step);
+  nh_.param("executive/approach_force_verify_step", adaptive_params_.approach_force_verify_step,
+      adaptive_params_.approach_force_verify_step);
+  nh_.param("executive/approach_verify_extra_radius", adaptive_params_.approach_verify_extra_radius,
+      adaptive_params_.approach_verify_extra_radius);
+
+  nh_.param("executive/search_stall_reselect_count", adaptive_params_.search_stall_reselect_count,
+      adaptive_params_.search_stall_reselect_count);
+  nh_.param("executive/search_stall_legacy_count", adaptive_params_.search_stall_legacy_count,
+      adaptive_params_.search_stall_legacy_count);
+  nh_.param("executive/approach_stall_trigger_count", adaptive_params_.approach_stall_trigger_count,
+      adaptive_params_.approach_stall_trigger_count);
+  nh_.param("executive/approach_recovery_clear_count", adaptive_params_.approach_recovery_clear_count,
+      adaptive_params_.approach_recovery_clear_count);
+
+  nh_.param("executive/verify_turn_limit", adaptive_params_.verify_turn_limit,
+      adaptive_params_.verify_turn_limit);
+  nh_.param("executive/verify_detect_delay", adaptive_params_.verify_detect_delay,
+      adaptive_params_.verify_detect_delay);
+  nh_.param("executive/verify_confirm_confidence", adaptive_params_.verify_confirm_confidence,
+      adaptive_params_.verify_confirm_confidence);
+  nh_.param("executive/verify_confirm_obs", adaptive_params_.verify_confirm_obs,
+      adaptive_params_.verify_confirm_obs);
+  nh_.param(
+      "executive/verify_itm_gate_floor", adaptive_params_.verify_itm_gate_floor,
+      adaptive_params_.verify_itm_gate_floor);
+
+  nh_.param("executive/late_stop_min_step", adaptive_params_.late_stop_min_step,
+      adaptive_params_.late_stop_min_step);
+  nh_.param("executive/late_stop_extra_radius", adaptive_params_.late_stop_extra_radius,
+      adaptive_params_.late_stop_extra_radius);
+  nh_.param("executive/late_stop_confidence", adaptive_params_.late_stop_confidence,
+      adaptive_params_.late_stop_confidence);
+  nh_.param("executive/late_stop_obs", adaptive_params_.late_stop_obs,
+      adaptive_params_.late_stop_obs);
+  nh_.param("executive/late_stop_itm_margin", adaptive_params_.late_stop_itm_margin,
+      adaptive_params_.late_stop_itm_margin);
+
+  nh_.param("executive/state_diag_log_interval_steps", adaptive_params_.state_diag_log_interval_steps,
+      adaptive_params_.state_diag_log_interval_steps);
+  nh_.param("executive/state_diag_warn_state_steps", adaptive_params_.state_diag_warn_state_steps,
+      adaptive_params_.state_diag_warn_state_steps);
+
+  ROS_INFO("[Executive Params] itm_th=%.3f verify_turn=%d verify_conf=%.2f verify_obs=%d "
+           "late_stop(step=%d, extra_r=%.2f, conf=%.2f, obs=%d, itm_margin=%.2f)",
+      itm_confirm_threshold_, adaptive_params_.verify_turn_limit,
+      adaptive_params_.verify_confirm_confidence, adaptive_params_.verify_confirm_obs,
+      adaptive_params_.late_stop_min_step, adaptive_params_.late_stop_extra_radius,
+      adaptive_params_.late_stop_confidence, adaptive_params_.late_stop_obs,
+      adaptive_params_.late_stop_itm_margin);
+  ROS_INFO("[Executive Params] search_force=%d search_late=%d search_stall=(%d,%d) "
+           "approach_stall=%d approach_force_verify=%d approach_extra_r=%.2f",
+      adaptive_params_.search_force_suspect_step, adaptive_params_.search_late_candidate_step,
+      adaptive_params_.search_stall_reselect_count, adaptive_params_.search_stall_legacy_count,
+      adaptive_params_.approach_stall_trigger_count, adaptive_params_.approach_force_verify_step,
+      adaptive_params_.approach_verify_extra_radius);
+}
+
+void ExplorationFSM::computeAdaptiveParams()
+{
+  if (adaptive_params_.params_computed)
+    return;
+
+  // Extract scene features
+  double resolution = expl_manager_->sdf_map_->getResolution();
+  Vector2d bmin, bmax;
+  expl_manager_->sdf_map_->getMapBoundary(bmin, bmax);
+  double map_diagonal = (bmax - bmin).norm();
+
+  adaptive_params_.resolution = resolution;
+  adaptive_params_.map_diagonal = map_diagonal;
+
+  // Stucking detection: based on resolution
+  adaptive_params_.stucking_distance = std::max(0.03, std::min(0.08, resolution * 1.0));
+
+  // Stucking count: based on map size (larger maps get more attempts)
+  // Increased base values for complex scenes
+  double size_factor = std::min(2.0, map_diagonal / 50.0);
+  adaptive_params_.max_stucking_count = 30 + static_cast<int>(15 * size_factor);
+  adaptive_params_.max_stucking_next_pos_count = 15 + static_cast<int>(8 * size_factor);
+
+  // Navigation distances: scaled by map diagonal
+  adaptive_params_.local_distance = std::max(0.5, std::min(1.5, map_diagonal / 100.0));
+  adaptive_params_.force_dormant_distance = std::max(0.2, std::min(0.5, resolution * 7.0));
+
+  // VERIFY radius: based on resolution
+  adaptive_params_.verify_radius = std::max(0.5, std::min(1.2, resolution * 15.0));
+
+  // Subgoal stall distance - reduced threshold for more tolerance
+  adaptive_params_.subgoal_stall_distance = std::max(0.15, std::min(0.4, resolution * 5.0));
+
+  // Time windows: based on map diagonal
+  adaptive_params_.t_suspect = std::max(4.0, std::min(10.0, map_diagonal / 15.0));
+  adaptive_params_.recent_detection_window = std::max(2.0, std::min(5.0, map_diagonal / 30.0));
+  adaptive_params_.candidate_freshness = std::max(1.5, std::min(3.0, map_diagonal / 40.0));
+
+  // A* search parameters: based on resolution
+  adaptive_params_.astar_step = resolution;
+  adaptive_params_.astar_tolerance = resolution * 0.2;
+
+  // Candidate merge radius: based on resolution
+  adaptive_params_.candidate_merge_radius = std::max(0.4, std::min(1.0, resolution * 12.0));
+
+  // Confidence boost: based on detection statistics
+  adaptive_params_.confidence_boost = 0.08;
+
+  // Anti-spin threshold: larger maps tolerate more consecutive turns
+  int spin_base = 4 + static_cast<int>(map_diagonal / 30.0);
+  adaptive_params_.anti_spin_threshold = std::max(4, std::min(10, spin_base));
+
+  // Legacy-to-executive transition: preserve stricter configured budgets instead of shrinking them.
+  int exec_base = 15 + static_cast<int>(map_diagonal / 5.0);
+  int adaptive_exec_base = std::max(15, std::min(50, exec_base));
+  adaptive_params_.legacy_to_executive_steps =
+      std::max(adaptive_params_.legacy_to_executive_steps, adaptive_exec_base);
+
+  // Semantic weight: scale with map size (sparse scenes need less amplification)
+  adaptive_params_.semantic_weight = std::max(20.0, std::min(80.0, map_diagonal * 1.0));
+
+  adaptive_params_.params_computed = true;
+
+  ROS_INFO("[Adaptive] resolution=%.3f, map_diagonal=%.2f", resolution, map_diagonal);
+  ROS_INFO("[Adaptive] stucking_dist=%.3f, max_stucking_count=%d, max_stucking_next_pos=%d",
+      adaptive_params_.stucking_distance, adaptive_params_.max_stucking_count,
+      adaptive_params_.max_stucking_next_pos_count);
+  ROS_INFO("[Adaptive] local_dist=%.2f, verify_radius=%.2f, subgoal_stall=%.2f",
+      adaptive_params_.local_distance, adaptive_params_.verify_radius,
+      adaptive_params_.subgoal_stall_distance);
+  ROS_INFO("[Adaptive] t_suspect=%.1f, recent_window=%.1f, candidate_fresh=%.1f",
+      adaptive_params_.t_suspect, adaptive_params_.recent_detection_window,
+      adaptive_params_.candidate_freshness);
+  ROS_INFO("[Adaptive] astar_step=%.3f, astar_tol=%.3f, merge_radius=%.2f",
+      adaptive_params_.astar_step, adaptive_params_.astar_tolerance,
+      adaptive_params_.candidate_merge_radius);
+  ROS_INFO("[Adaptive] anti_spin=%d, legacy_to_exec=%d, semantic_weight=%.1f",
+      adaptive_params_.anti_spin_threshold, adaptive_params_.legacy_to_executive_steps,
+      adaptive_params_.semantic_weight);
+
+  expl_manager_->semantic_weight_ = adaptive_params_.semantic_weight;
+}
+
+void ExplorationFSM::updateEpisodeHistory(const Vector2d& current_pos)
+{
+  if (episode_history_.step_count > 0) {
+    double dist = (current_pos - episode_history_.last_position).norm();
+    episode_history_.total_distance += dist;
+  }
+  episode_history_.last_position = current_pos;
+  episode_history_.step_count++;
+
+  if (adaptive_params_.params_computed && episode_history_.total_distance > 20.0) {
+    int spin_base = 4 + static_cast<int>(adaptive_params_.map_diagonal / 30.0);
+    adaptive_params_.anti_spin_threshold = std::max(4, std::min(10, spin_base + 2));
+  }
+}
+
+void ExplorationFSM::logStateDurationDiagnostics(const string& tag) const
+{
+  ROS_INFO(
+      "[EpisodeDiag][%s] total_steps=%d dist=%.2f escape=%d failover=%d "
+      "SEARCH=%d/%d SUSPECT=%d/%d APPROACH=%d/%d VERIFY=%d/%d FAILOVER=%d/%d SUCCESS=%d/%d",
+      tag.c_str(), episode_history_.step_count, episode_history_.total_distance,
+      episode_history_.escape_attempts, executive_failover_count_,
+      state_diag_.state_steps[0], state_diag_.state_entries[0],
+      state_diag_.state_steps[1], state_diag_.state_entries[1],
+      state_diag_.state_steps[2], state_diag_.state_entries[2],
+      state_diag_.state_steps[3], state_diag_.state_entries[3],
+      state_diag_.state_steps[4], state_diag_.state_entries[4],
+      state_diag_.state_steps[5], state_diag_.state_entries[5]);
+}
+
+void ExplorationFSM::recordDetectionResult(bool success)
+{
+  if (!current_target_label_.empty()) {
+    detection_stats_[current_target_label_].update(success);
+    double threshold = detection_stats_[current_target_label_].adaptive_threshold;
+    ROS_INFO("[DetectionStats] target=%s success=%d new_threshold=%.3f",
+        current_target_label_.c_str(), success, threshold);
+  }
 }
 
 void ExplorationFSM::transitionExecutiveState(ExecutiveState new_state, const string& reason)
@@ -194,16 +398,27 @@ void ExplorationFSM::transitionExecutiveState(ExecutiveState new_state, const st
           (new_state == ExecutiveState::APPROACH || new_state == ExecutiveState::SEARCH);
       break;
     case ExecutiveState::SUCCESS:
-      valid_transition = false;
+      valid_transition = (new_state == ExecutiveState::SEARCH || new_state == ExecutiveState::FAILOVER);
       break;
   }
   ROS_ASSERT_MSG(valid_transition, "Invalid executive transition: %d -> %d",
       static_cast<int>(executive_state_), static_cast<int>(new_state));
 
+  const int prev_idx = executiveStateToIdx(executive_state_);
+  const int prev_steps = std::max(0, episode_history_.step_count - executive_state_enter_step_);
+  if (prev_steps >= adaptive_params_.state_diag_warn_state_steps) {
+    ROS_WARN("[ExecutiveDiag] prolonged state %d (%d steps) before transition: %s",
+        prev_idx, prev_steps, reason.c_str());
+  }
+
   ROS_INFO("[Executive] %s: %d -> %d", reason.c_str(), static_cast<int>(executive_state_),
       static_cast<int>(new_state));
   executive_state_ = new_state;
   executive_state_enter_time_ = ros::Time::now().toSec();
+  executive_state_enter_step_ = episode_history_.step_count;
+  const int new_idx = executiveStateToIdx(new_state);
+  if (new_idx >= 0 && new_idx < 6)
+    state_diag_.state_entries[new_idx]++;
   spin_accumulator_ = 0.0;
   translation_accumulator_ = 0.0;
   subgoal_stall_count_ = 0;
@@ -296,13 +511,15 @@ void ExplorationFSM::updateObjectMemory(double now)
   auto& labels = expl_manager_->ed_->object_labels_;
   int num = std::min((int)averages.size(), (int)labels.size());
 
+  int target_detections = 0;
   for (int i = 0; i < num; ++i) {
     const Vector2d& det_pos = averages[i];
     const bool is_target_detection = (labels[i] == 0);
+    if (is_target_detection) target_detections++;
     const double confidence_gain =
         is_target_detection ? ExecutiveConstants::ALPHA : ExecutiveConstants::ALPHA * 0.05;
     int matched_idx = -1;
-    double best_dist = ExecutiveConstants::CANDIDATE_MERGE_RADIUS;
+    double best_dist = adaptive_params_.candidate_merge_radius;
     for (int j = 0; j < (int)object_memory_.size(); ++j) {
       double dist = (object_memory_[j].position - det_pos).norm();
       if (dist <= best_dist) {
@@ -317,6 +534,8 @@ void ExplorationFSM::updateObjectMemory(double now)
       if (is_target_detection) {
         candidate.target_observation_count++;
         candidate.confidence = std::min(1.0, candidate.confidence + confidence_gain);
+        ROS_WARN_THROTTLE(1.0, "[ObjMem] Updated target candidate id=%d conf=%.2f obs=%d age=%.2f",
+            candidate.id, candidate.confidence, candidate.target_observation_count, now - candidate.last_seen_time);
       }
       else {
         candidate.non_target_observation_count++;
@@ -334,8 +553,10 @@ void ExplorationFSM::updateObjectMemory(double now)
       candidate.confidence = confidence_gain;
       candidate.first_seen_time = now;
       candidate.last_seen_time = now;
-      if (is_target_detection)
+      if (is_target_detection) {
         candidate.target_observation_count = 1;
+        ROS_WARN("[ObjMem] New target candidate id=%d at (%.2f, %.2f)", candidate.id, det_pos.x(), det_pos.y());
+      }
       else
         candidate.non_target_observation_count = 1;
       object_memory_.push_back(candidate);
@@ -402,7 +623,8 @@ int ExplorationFSM::selectBestCandidate(double now, bool allow_visited) const
     if (candidate.target_observation_count <= 0)
       continue;
 
-    double priority = candidate.confidence - candidate.negative_evidence -
+    double obs_bonus = 0.05 * std::min(5, candidate.target_observation_count);
+    double priority = candidate.confidence - candidate.negative_evidence + obs_bonus -
                       computeRevisitPenalty(candidate.position, now) -
                       computeFailurePenalty(candidate.position);
     if (priority > best_priority) {
@@ -423,9 +645,20 @@ bool ExplorationFSM::hasRecentDetection(int candidate_id, double now) const
   const ObjectCandidate* candidate = getCandidate(candidate_id);
   if (candidate == nullptr)
     return false;
-  if (candidate->target_observation_count <= 0)
+  if (candidate->target_observation_count < 1)
     return false;
-  return (now - candidate->last_seen_time) <= 1.0 && candidate->confidence >= 0.20;
+
+  double conf_threshold = adaptive_params_.confidence_threshold;
+  if (!current_target_label_.empty()) {
+    auto it = detection_stats_.find(current_target_label_);
+    if (it != detection_stats_.end()) {
+      conf_threshold = it->second.adaptive_threshold;
+    }
+  }
+
+  double dynamic_window = adaptive_params_.recent_detection_window + 
+                          episode_history_.total_distance / 100.0;
+  return (now - candidate->last_seen_time) <= dynamic_window && candidate->confidence >= conf_threshold;
 }
 
 bool ExplorationFSM::findApproachSubgoal(
@@ -440,7 +673,9 @@ bool ExplorationFSM::findApproachSubgoal(
   double best_len = std::numeric_limits<double>::max();
   auto* path_finder = expl_manager_->path_finder_.get();
   path_finder->reset();
-  if (path_finder->astarSearch(current_pos, candidate->position, 0.25, 0.01) == Astar2D::REACH_END) {
+  const double astar_step = adaptive_params_.astar_step;
+  const double astar_tol = adaptive_params_.astar_tolerance;
+  if (path_finder->astarSearch(current_pos, candidate->position, astar_step, astar_tol) == Astar2D::REACH_END) {
     best_path = path_finder->getPath();
     best_len = Astar2D::pathLength(best_path);
   }
@@ -456,7 +691,7 @@ bool ExplorationFSM::findApproachSubgoal(
       if (expl_manager_->sdf_map_->getInflateOccupancy(view_pos) == 1)
         continue;
       path_finder->reset();
-      if (path_finder->astarSearch(current_pos, view_pos, 0.25, 0.01) != Astar2D::REACH_END)
+      if (path_finder->astarSearch(current_pos, view_pos, astar_step, astar_tol) != Astar2D::REACH_END)
         continue;
       vector<Vector2d> path = path_finder->getPath();
       double path_len = Astar2D::pathLength(path);
@@ -493,12 +728,14 @@ bool ExplorationFSM::findFrontierSubgoal(
   double best_len = std::numeric_limits<double>::max();
   Vector2d best_pos = Vector2d::Zero();
   vector<Vector2d> best_path;
+  const double astar_step = adaptive_params_.astar_step;
+  const double astar_tol = adaptive_params_.astar_tolerance;
 
   int num = std::min((int)frontier_averages.size(), (int)frontiers.size());
   for (int i = 0; i < num; ++i) {
     const Vector2d& frontier_pos = frontier_averages[i];
     path_finder->reset();
-    if (path_finder->astarSearch(current_pos, frontier_pos, 0.25, 0.01) != Astar2D::REACH_END)
+    if (path_finder->astarSearch(current_pos, frontier_pos, astar_step, astar_tol) != Astar2D::REACH_END)
       continue;
     vector<Vector2d> path = path_finder->getPath();
     if (path.empty())
@@ -507,8 +744,14 @@ bool ExplorationFSM::findFrontierSubgoal(
     if (path_len + 1e-6 < min_distance)
       continue;
     double info_gain = static_cast<double>(frontiers[i].size());
-    double score =
-        info_gain - computeRevisitPenalty(frontier_pos, now) - computeFailurePenalty(frontier_pos);
+    double efficiency = info_gain / (path_len + 1.0);
+    double semantic_value = expl_manager_->sdf_map_->value_map_->getValue(frontier_pos);
+    double semantic_bonus = semantic_value * adaptive_params_.semantic_weight;
+    double revisit_pen = computeRevisitPenalty(frontier_pos, now);
+    double failure_pen = computeFailurePenalty(frontier_pos);
+    double score = efficiency + semantic_bonus - revisit_pen - failure_pen;
+    ROS_INFO_THROTTLE(2.0, "[ExecFrontier] i=%d pos=(%.2f,%.2f) path=%.2f gain=%.0f eff=%.3f sem=%.3f rev=%.3f fail=%.3f score=%.3f",
+        i, frontier_pos(0), frontier_pos(1), path_len, info_gain, efficiency, semantic_bonus, revisit_pen, failure_pen, score);
     if (score > best_score || (std::fabs(score - best_score) < 1e-6 && path_len < best_len)) {
       best_score = score;
       best_len = path_len;
@@ -519,6 +762,9 @@ bool ExplorationFSM::findFrontierSubgoal(
 
   if (best_path.empty())
     return false;
+
+  ROS_WARN_THROTTLE(2.0, "[ExecFrontier] BEST pos=(%.2f,%.2f) score=%.3f out of %d frontiers",
+      best_pos(0), best_pos(1), best_score, num);
 
   decision.type = SubgoalType::FRONTIER;
   decision.candidate_id = -1;
@@ -535,6 +781,8 @@ bool ExplorationFSM::findTranslationSubgoal(
   const vector<double> distances = { ExecutiveConstants::MIN_TRANSLATION, 0.8, 1.0, 1.2 };
   const vector<double> yaw_offsets = { 0.0, M_PI / 6.0, -M_PI / 6.0, M_PI / 3.0, -M_PI / 3.0,
     M_PI / 2.0, -M_PI / 2.0, 2.0 * M_PI / 3.0, -2.0 * M_PI / 3.0, M_PI };
+  const double astar_step = adaptive_params_.astar_step;
+  const double astar_tol = adaptive_params_.astar_tolerance;
 
   for (double dist : distances) {
     for (double yaw_offset : yaw_offsets) {
@@ -545,7 +793,7 @@ bool ExplorationFSM::findTranslationSubgoal(
       if (expl_manager_->sdf_map_->getInflateOccupancy(target) == 1)
         continue;
       path_finder->reset();
-      if (path_finder->astarSearch(current_pos, target, 0.25, 0.01) != Astar2D::REACH_END)
+      if (path_finder->astarSearch(current_pos, target, astar_step, astar_tol) != Astar2D::REACH_END)
         continue;
       decision.type = SubgoalType::FRONTIER;
       decision.candidate_id = -1;
@@ -600,7 +848,11 @@ int ExplorationFSM::callLegacyPlannerStep(
 {
   (void)now;
   Vector2d last_pos(fd_->last_start_pos_(0), fd_->last_start_pos_(1));
-  const double stucking_distance = FSMConstants::STUCKING_DISTANCE;
+
+  computeAdaptiveParams();
+  updateEpisodeHistory(current_pos);
+
+  const double stucking_distance = adaptive_params_.stucking_distance;
 
   int last_action = fd_->newest_action_;
   if (!fd_->escape_stucking_flag_ && (current_pos - last_pos).norm() < stucking_distance &&
@@ -628,27 +880,50 @@ int ExplorationFSM::callLegacyPlannerStep(
   }
 
   if (fd_->escape_stucking_flag_) {
-    if (fd_->escape_stucking_count_ == 0)
-      fd_->newest_action_ = ACTION::TURN_RIGHT;
-    else if (fd_->escape_stucking_count_ == 1)
-      fd_->newest_action_ = ACTION::MOVE_FORWARD;
-    else if (fd_->escape_stucking_count_ == 2)
-      fd_->newest_action_ = ACTION::TURN_RIGHT;
-    else if (fd_->escape_stucking_count_ == 3)
-      fd_->newest_action_ = ACTION::MOVE_FORWARD;
-    else if (fd_->escape_stucking_count_ == 4)
-      fd_->newest_action_ = ACTION::TURN_LEFT;
-    else if (fd_->escape_stucking_count_ == 5)
-      fd_->newest_action_ = ACTION::TURN_LEFT;
-    else if (fd_->escape_stucking_count_ == 6)
-      fd_->newest_action_ = ACTION::TURN_LEFT;
-    else if (fd_->escape_stucking_count_ == 7)
-      fd_->newest_action_ = ACTION::MOVE_FORWARD;
-    else if (fd_->escape_stucking_count_ == 8)
-      fd_->newest_action_ = ACTION::TURN_LEFT;
-    else if (fd_->escape_stucking_count_ == 9)
-      fd_->newest_action_ = ACTION::MOVE_FORWARD;
-    else {
+    bool use_aggressive_escape = (episode_history_.escape_attempts > 2);
+
+    if (use_aggressive_escape) {
+      if (fd_->escape_stucking_count_ == 0)
+        fd_->newest_action_ = ACTION::TURN_RIGHT;
+      else if (fd_->escape_stucking_count_ == 1)
+        fd_->newest_action_ = ACTION::TURN_RIGHT;
+      else if (fd_->escape_stucking_count_ == 2)
+        fd_->newest_action_ = ACTION::MOVE_FORWARD;
+      else if (fd_->escape_stucking_count_ == 3)
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+      else if (fd_->escape_stucking_count_ == 4)
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+      else if (fd_->escape_stucking_count_ == 5)
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+      else if (fd_->escape_stucking_count_ == 6)
+        fd_->newest_action_ = ACTION::MOVE_FORWARD;
+      else if (fd_->escape_stucking_count_ == 7)
+        fd_->newest_action_ = ACTION::MOVE_FORWARD;
+    } else {
+      if (fd_->escape_stucking_count_ == 0)
+        fd_->newest_action_ = ACTION::TURN_RIGHT;
+      else if (fd_->escape_stucking_count_ == 1)
+        fd_->newest_action_ = ACTION::MOVE_FORWARD;
+      else if (fd_->escape_stucking_count_ == 2)
+        fd_->newest_action_ = ACTION::TURN_RIGHT;
+      else if (fd_->escape_stucking_count_ == 3)
+        fd_->newest_action_ = ACTION::MOVE_FORWARD;
+      else if (fd_->escape_stucking_count_ == 4)
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+      else if (fd_->escape_stucking_count_ == 5)
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+      else if (fd_->escape_stucking_count_ == 6)
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+      else if (fd_->escape_stucking_count_ == 7)
+        fd_->newest_action_ = ACTION::MOVE_FORWARD;
+      else if (fd_->escape_stucking_count_ == 8)
+        fd_->newest_action_ = ACTION::TURN_LEFT;
+      else if (fd_->escape_stucking_count_ == 9)
+        fd_->newest_action_ = ACTION::MOVE_FORWARD;
+    }
+
+    int max_escape_count = use_aggressive_escape ? 8 : 10;
+    if (fd_->escape_stucking_count_ >= max_escape_count) {
       fd_->escape_stucking_flag_ = false;
       expl_manager_->sdf_map_->setForceOccGrid(current_pos);
       double forward_distance = FSMConstants::FORWARD_DISTANCE;
@@ -679,9 +954,13 @@ int ExplorationFSM::callLegacyPlannerStep(
   if (fd_->dormant_frontier_flag_) {
     fd_->replan_flag_ = true;
     fd_->dormant_frontier_flag_ = false;
+    episode_history_.frontier_switches++;
   }
   else if (fd_->final_result_ == FINAL_RESULT::EXPLORE && !frontier_change_flag_) {
     fd_->replan_flag_ = false;
+  }
+  else if (frontier_change_flag_) {
+    episode_history_.frontier_switches++;
   }
 
   int expl_res = expl_manager_->planNextBestPoint(fd_->start_pt_, fd_->start_yaw_(0));
@@ -712,7 +991,7 @@ int ExplorationFSM::callLegacyPlannerStep(
   double min_dist = (current_pos - end_pos).norm();
 
   if (final_res == FINAL_RESULT::EXPLORE) {
-    if (min_dist < FSMConstants::FORCE_DORMANT_DISTANCE) {
+    if (min_dist < adaptive_params_.force_dormant_distance) {
       expl_manager_->frontier_map2d_->setForceDormantFrontier(end_pos);
       fd_->dormant_frontier_flag_ = true;
     }
@@ -725,7 +1004,7 @@ int ExplorationFSM::callLegacyPlannerStep(
       fd_->stucking_next_pos_count_ = 0;
     }
 
-    if (fd_->stucking_next_pos_count_ >= FSMConstants::MAX_STUCKING_NEXT_POS_COUNT) {
+    if (fd_->stucking_next_pos_count_ >= adaptive_params_.max_stucking_next_pos_count) {
       fd_->stucking_action_count_ = 0;
       fd_->stucking_next_pos_count_ = 0;
       expl_manager_->frontier_map2d_->setForceDormantFrontier(end_pos);
@@ -740,23 +1019,59 @@ int ExplorationFSM::callLegacyPlannerStep(
     fd_->stucking_action_count_ = 0;
   }
 
-  if (fd_->stucking_action_count_ >= FSMConstants::MAX_STUCKING_COUNT) {
+  if (fd_->stucking_action_count_ >= adaptive_params_.max_stucking_count) {
+    episode_history_.escape_attempts++;
+    ROS_WARN("[Adaptive] STUCKING detected after %d actions (threshold=%d, escape_attempts=%d)",
+        fd_->stucking_action_count_, adaptive_params_.max_stucking_count, episode_history_.escape_attempts);
+    
+    // Allow up to 5 escape attempts before giving up
+    if (episode_history_.escape_attempts < 5) {
+      fd_->stucking_action_count_ = 0;
+      fd_->stucking_next_pos_count_ = 0;
+      // Random escape action: alternate between turn and move
+      int escape_action = (episode_history_.escape_attempts % 2 == 0) ? ACTION::TURN_LEFT : ACTION::TURN_RIGHT;
+      if (episode_history_.escape_attempts >= 3) {
+        escape_action = ACTION::MOVE_FORWARD;
+      }
+      ROS_WARN("[Adaptive] Attempting escape action %d (attempt %d/5)", escape_action, episode_history_.escape_attempts);
+      return escape_action;
+    }
+    
     final_res = FINAL_RESULT::STUCKING;
     return ACTION::STOP;
   }
 
+  int planned_action;
   if (expl_res == EXPL_RESULT::SEARCH_EXTREME) {
-    return planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_, false);
+    planned_action = planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_, false);
+  } else {
+    planned_action = planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_);
   }
-  return planNextBestAction(current_pos, current_yaw, expl_manager_->ed_->next_best_path_);
+
+  if (planned_action == ACTION::TURN_LEFT || planned_action == ACTION::TURN_RIGHT) {
+    episode_history_.consecutive_turn_count++;
+    if (episode_history_.consecutive_turn_count >= adaptive_params_.anti_spin_threshold) {
+      ROS_WARN("[AntiSpin] %d consecutive turns (threshold=%d), forcing MOVE_FORWARD",
+          episode_history_.consecutive_turn_count, adaptive_params_.anti_spin_threshold);
+      episode_history_.consecutive_turn_count = 0;
+      return ACTION::MOVE_FORWARD;
+    }
+  } else {
+    episode_history_.consecutive_turn_count = 0;
+  }
+
+  return planned_action;
 }
 
 int ExplorationFSM::runApproachRecovery()
 {
   static const int kRecoverySequence[] = {
-    ACTION::TURN_RIGHT, ACTION::MOVE_FORWARD, ACTION::TURN_RIGHT, ACTION::MOVE_FORWARD,
-    ACTION::TURN_LEFT, ACTION::TURN_LEFT, ACTION::TURN_LEFT, ACTION::MOVE_FORWARD,
-    ACTION::TURN_LEFT, ACTION::MOVE_FORWARD
+    ACTION::TURN_RIGHT, ACTION::TURN_RIGHT, ACTION::MOVE_FORWARD, 
+    ACTION::TURN_RIGHT, ACTION::MOVE_FORWARD, ACTION::MOVE_FORWARD,
+    ACTION::TURN_LEFT, ACTION::TURN_LEFT, ACTION::TURN_LEFT, ACTION::TURN_LEFT,
+    ACTION::MOVE_FORWARD, ACTION::MOVE_FORWARD,
+    ACTION::TURN_LEFT, ACTION::MOVE_FORWARD,
+    ACTION::TURN_RIGHT, ACTION::TURN_RIGHT, ACTION::MOVE_FORWARD
   };
   static const int kRecoverySequenceSize =
       static_cast<int>(sizeof(kRecoverySequence) / sizeof(kRecoverySequence[0]));
@@ -769,6 +1084,7 @@ int ExplorationFSM::runApproachRecovery()
   }
   int action = kRecoverySequence[approach_recovery_step_];
   approach_recovery_step_++;
+  ROS_INFO("[Recovery] Step %d/%d action=%d", approach_recovery_step_, kRecoverySequenceSize, action);
   return action;
 }
 
@@ -776,7 +1092,27 @@ int ExplorationFSM::executeSearchState(
     double now, const Vector2d& current_pos, double current_yaw, int& final_res)
 {
   final_res = FINAL_RESULT::EXPLORE;
+  
+  int target_count = 0;
+  double best_age = 999.0;
+  for (const auto& c : object_memory_) {
+    if (c.target_observation_count > 0) {
+      target_count++;
+      double age = now - c.last_seen_time;
+      if (age < best_age) best_age = age;
+    }
+  }
+  ROS_WARN_THROTTLE(0.5, "[Executive SEARCH] legacy=%d failover=%d targets=%d best_age=%.2f mem_size=%d",
+      legacy_fallback_mode_, executive_failover_count_, target_count, best_age, (int)object_memory_.size());
+
+  if (legacy_fallback_mode_ && episode_history_.step_count > adaptive_params_.legacy_to_executive_steps && target_count > 0) {
+    legacy_fallback_mode_ = false;
+    ROS_WARN("[Executive] Auto-transition from legacy to executive after %d steps (threshold=%d) with %d targets",
+        episode_history_.step_count, adaptive_params_.legacy_to_executive_steps, target_count);
+  }
+
   if (legacy_fallback_mode_) {
+    ROS_WARN_THROTTLE(1.0, "[Executive] Using legacy fallback mode");
     return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
   }
   const bool spin_budget_exceeded = spin_accumulator_ > ExecutiveConstants::SPIN_BUDGET;
@@ -788,9 +1124,10 @@ int ExplorationFSM::executeSearchState(
       continue;
     if (candidate.target_observation_count <= 0)
       continue;
-    if ((now - candidate.last_seen_time) > 0.5)
+    if ((now - candidate.last_seen_time) > adaptive_params_.candidate_freshness)
       continue;
-    double priority = candidate.confidence - candidate.negative_evidence -
+    double obs_bonus = 0.05 * std::min(5, candidate.target_observation_count);
+    double priority = candidate.confidence - candidate.negative_evidence + obs_bonus -
                       computeRevisitPenalty(candidate.position, now) -
                       computeFailurePenalty(candidate.position);
     if (priority > best_recent_priority) {
@@ -798,26 +1135,53 @@ int ExplorationFSM::executeSearchState(
       recent_candidate = candidate.id;
     }
   }
-  if (recent_candidate >= 0 && best_recent_priority >= 0.08) {
+  double base_thresh = 0.05 - 0.01 * (episode_history_.total_distance / 50.0);
+  if (!detection_stats_.empty()) {
+    double avg_success = 0.0;
+    for (const auto& kv : detection_stats_)
+      avg_success += static_cast<double>(kv.second.successful_verifies) / std::max(1, kv.second.total_approaches);
+    avg_success /= detection_stats_.size();
+    base_thresh *= (1.0 - 0.5 * avg_success);
+  }
+  double suspect_threshold = std::max(0.01, base_thresh);
+  ROS_WARN_THROTTLE(1.0, "[Executive SEARCH detail] recent=%d priority=%.3f threshold=%.3f",
+      recent_candidate, best_recent_priority, suspect_threshold);
+  const bool force_suspect_by_step =
+      (recent_candidate >= 0 && episode_history_.step_count >= adaptive_params_.search_force_suspect_step);
+  if (recent_candidate >= 0 && (best_recent_priority >= suspect_threshold || force_suspect_by_step)) {
     legacy_fallback_mode_ = false;
     executive_failover_count_ = 0;
     suspect_candidate_id_ = recent_candidate;
-    transitionExecutiveState(ExecutiveState::SUSPECT, "SEARCH->SUSPECT");
+    transitionExecutiveState(ExecutiveState::SUSPECT,
+        force_suspect_by_step ? "SEARCH->SUSPECT (force by step)" : "SEARCH->SUSPECT");
     return executeSuspectState(now, current_pos, current_yaw, final_res);
   }
-  if (legacy_fallback_mode_ || executive_failover_count_ >= 3) {
+
+  if (recent_candidate < 0 &&
+      episode_history_.step_count > adaptive_params_.search_late_candidate_step) {
+    int fallback_candidate = selectBestCandidate(now, true);
+    if (fallback_candidate >= 0) {
+      legacy_fallback_mode_ = false;
+      executive_failover_count_ = 0;
+      suspect_candidate_id_ = fallback_candidate;
+      transitionExecutiveState(ExecutiveState::SUSPECT, "SEARCH late fallback candidate");
+      return executeSuspectState(now, current_pos, current_yaw, final_res);
+    }
+  }
+  if (executive_failover_count_ >= 3) {
     legacy_fallback_mode_ = true;
     return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
   }
 
   bool need_new_subgoal = !current_subgoal_.valid || current_subgoal_.type != SubgoalType::FRONTIER ||
-                          distanceToSubgoal(current_subgoal_, current_pos) < 0.35;
-  if (current_subgoal_.valid && subgoal_stall_count_ >= 8) {
+                          distanceToSubgoal(current_subgoal_, current_pos) < adaptive_params_.subgoal_stall_distance;
+  if (current_subgoal_.valid &&
+      subgoal_stall_count_ >= adaptive_params_.search_stall_reselect_count) {
     addFailedSubgoalPenalty(current_subgoal_.position);
     need_new_subgoal = true;
     ROS_WARN_THROTTLE(
         1.0, "[Executive] SEARCH subgoal stalled, reselect frontier/candidate.");
-    if (subgoal_stall_count_ >= 12) {
+    if (subgoal_stall_count_ >= adaptive_params_.search_stall_legacy_count) {
       legacy_fallback_mode_ = true;
       return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
     }
@@ -883,16 +1247,24 @@ int ExplorationFSM::executeSuspectState(
     return executeSearchState(now, current_pos, current_yaw, final_res);
   }
 
-  if (candidate->last_seen_time > executive_state_enter_time_ + 1e-3) {
+  const int suspect_state_steps = std::max(0, episode_history_.step_count - executive_state_enter_step_);
+  const bool has_recent_signal =
+      (candidate->last_seen_time > executive_state_enter_time_ - 1e-3) ||
+      hasRecentDetection(suspect_candidate_id_, now);
+  const bool timed_soft_promotion = suspect_state_steps >= 4 &&
+                                    candidate->target_observation_count >= 1 &&
+                                    candidate->confidence >= 0.12;
+  if (has_recent_signal || timed_soft_promotion) {
     candidate->confidence = std::min(1.0, candidate->confidence + ExecutiveConstants::ALPHA);
     legacy_fallback_mode_ = false;
     executive_failover_count_ = 0;
     active_candidate_id_ = candidate->id;
-    transitionExecutiveState(ExecutiveState::APPROACH, "SUSPECT confirmed");
+    transitionExecutiveState(ExecutiveState::APPROACH,
+        timed_soft_promotion && !has_recent_signal ? "SUSPECT timed soft promotion" : "SUSPECT confirmed");
     return executeApproachState(now, current_pos, current_yaw, final_res);
   }
 
-  if ((now - executive_state_enter_time_) > ExecutiveConstants::T_SUSPECT) {
+  if ((now - executive_state_enter_time_) > adaptive_params_.t_suspect) {
     candidate->confidence *= ExecutiveConstants::DECAY_FACTOR;
     transitionExecutiveState(ExecutiveState::SEARCH, "SUSPECT timeout");
     return executeSearchState(now, current_pos, current_yaw, final_res);
@@ -935,7 +1307,7 @@ int ExplorationFSM::executeApproachState(
   ROS_ASSERT_MSG(!candidate->failed, "Failed candidate selected in APPROACH.");
 
   if (approach_recovery_active_) {
-    if (subgoal_stall_count_ < 8) {
+    if (subgoal_stall_count_ < adaptive_params_.approach_recovery_clear_count) {
       approach_recovery_active_ = false;
       approach_recovery_step_ = 0;
     }
@@ -953,7 +1325,7 @@ int ExplorationFSM::executeApproachState(
     }
   }
 
-  if (subgoal_stall_count_ >= 8) {
+  if (subgoal_stall_count_ >= adaptive_params_.approach_stall_trigger_count) {
     approach_recovery_active_ = true;
     approach_recovery_step_ = 0;
     int recovery_action = runApproachRecovery();
@@ -968,13 +1340,21 @@ int ExplorationFSM::executeApproachState(
     return executeFailoverState(now, current_pos, current_yaw, final_res);
   }
 
-  if ((current_pos - candidate->position).norm() < ExecutiveConstants::VERIFY_RADIUS) {
+  double dist_to_cand = (current_pos - candidate->position).norm();
+  const int approach_state_steps = std::max(0, episode_history_.step_count - executive_state_enter_step_);
+  const bool force_verify_by_step = approach_state_steps >= adaptive_params_.approach_force_verify_step;
+  const double verify_trigger_radius = adaptive_params_.verify_radius +
+                                       (force_verify_by_step ? adaptive_params_.approach_verify_extra_radius : 0.0);
+  ROS_WARN_THROTTLE(1.0, "[APPROACH] dist=%.2f verify_r=%.2f trigger_r=%.2f stall=%d steps=%d",
+      dist_to_cand, adaptive_params_.verify_radius, verify_trigger_radius, subgoal_stall_count_,
+      approach_state_steps);
+  if (dist_to_cand < verify_trigger_radius) {
     transitionExecutiveState(ExecutiveState::VERIFY, "APPROACH close to candidate");
     return executeVerifyState(now, current_pos, current_yaw, final_res);
   }
 
   bool need_new_subgoal = !current_subgoal_.valid || current_subgoal_.candidate_id != active_candidate_id_ ||
-                          distanceToSubgoal(current_subgoal_, current_pos) < 0.20;
+                          distanceToSubgoal(current_subgoal_, current_pos) < adaptive_params_.subgoal_stall_distance * 0.6;
   if (need_new_subgoal) {
     SubgoalDecision decision;
     if (!findApproachSubgoal(active_candidate_id_, current_pos, decision)) {
@@ -1009,23 +1389,69 @@ int ExplorationFSM::executeVerifyState(
     return ACTION::STOP;
   }
 
-  if (hasRecentDetection(active_candidate_id_, now)) {
-    verify_detection_confirmed_ = true;
-    transitionExecutiveState(ExecutiveState::SUCCESS, "VERIFY confirmed");
-    final_res = FINAL_RESULT::REACH_OBJECT;
-    return ACTION::STOP;
+  double dist_to_candidate = (current_pos - candidate->position).norm();
+  bool detected_during_verify =
+      (candidate->last_seen_time > executive_state_enter_time_ + adaptive_params_.verify_detect_delay);
+  double itm_gate = itm_confirm_threshold_;
+  if (candidate->target_observation_count >= 3 || candidate->confidence >= 0.45) {
+    itm_gate -= 0.05;
+  }
+  itm_gate = std::max(adaptive_params_.verify_itm_gate_floor, itm_gate);
+
+  ROS_WARN_THROTTLE(1.0, "[VERIFY] dist=%.2f conf=%.2f obs=%d itm=%.3f gate=%.3f detected_in_verify=%d turn=%d",
+      dist_to_candidate, candidate->confidence, candidate->target_observation_count,
+      latest_itm_score_, itm_gate, detected_during_verify, verify_turn_count_);
+
+  if (verify_turn_count_ < adaptive_params_.verify_turn_limit) {
+    verify_turn_count_++;
+    if (verify_turn_count_ <= 2) {
+      return ACTION::TURN_LEFT;
+    } else if (verify_turn_count_ == 3) {
+      return ACTION::TURN_DOWN;
+    } else if (verify_turn_count_ <= 5) {
+      return ACTION::TURN_RIGHT;
+    } else if (verify_turn_count_ == 6) {
+      return ACTION::TURN_UP;
+    } else {
+      return ACTION::MOVE_FORWARD;
+    }
   }
 
-  if (verify_turn_count_ < 8) {
-    verify_turn_count_++;
-    return (verify_turn_count_ % 2 == 0) ? ACTION::TURN_LEFT : ACTION::TURN_RIGHT;
+  if (detected_during_verify && dist_to_candidate < adaptive_params_.verify_radius &&
+      candidate->confidence >= adaptive_params_.verify_confirm_confidence &&
+      candidate->target_observation_count >= adaptive_params_.verify_confirm_obs &&
+      latest_itm_score_ >= itm_gate) {
+    verify_detection_confirmed_ = true;
+    recordDetectionResult(true);
+    ROS_WARN("[VERIFY] Candidate confirmed (dist=%.2f conf=%.2f obs=%d itm=%.3f), delegating to legacy for final approach",
+        dist_to_candidate, candidate->confidence, candidate->target_observation_count, latest_itm_score_);
+    legacy_fallback_mode_ = true;
+    transitionExecutiveState(ExecutiveState::FAILOVER, "VERIFY confirmed -> legacy");
+    return callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
+  }
+
+  const double late_stop_itm_gate = std::max(0.0, itm_gate - adaptive_params_.late_stop_itm_margin);
+  const double late_stop_radius = adaptive_params_.verify_radius + adaptive_params_.late_stop_extra_radius;
+  if (episode_history_.step_count > adaptive_params_.late_stop_min_step && detected_during_verify &&
+      dist_to_candidate < late_stop_radius &&
+      candidate->confidence >= adaptive_params_.late_stop_confidence &&
+      candidate->target_observation_count >= adaptive_params_.late_stop_obs &&
+      latest_itm_score_ >= late_stop_itm_gate) {
+    verify_detection_confirmed_ = true;
+    recordDetectionResult(true);
+    final_res = FINAL_RESULT::REACH_OBJECT;
+    transitionExecutiveState(ExecutiveState::SUCCESS, "VERIFY late relaxed stop");
+    ROS_WARN("[VERIFY] Late relaxed stop triggered (step=%d dist=%.2f conf=%.2f obs=%d itm=%.3f)",
+        episode_history_.step_count, dist_to_candidate, candidate->confidence,
+        candidate->target_observation_count, latest_itm_score_);
+    return ACTION::STOP;
   }
 
   candidate->visited = true;
   candidate->negative_evidence += ExecutiveConstants::BETA;
-  candidate->negative_evidence += ExecutiveConstants::GAMMA;
   candidate->confidence *= ExecutiveConstants::DECAY_FACTOR;
   addFailedSubgoalPenalty(candidate->position);
+  recordDetectionResult(false);
   transitionExecutiveState(ExecutiveState::FAILOVER, "VERIFY failed");
   return executeFailoverState(now, current_pos, current_yaw, final_res);
 }
@@ -1033,7 +1459,8 @@ int ExplorationFSM::executeVerifyState(
 int ExplorationFSM::executeFailoverState(
     double now, const Vector2d& current_pos, double current_yaw, int& final_res)
 {
-  if (executive_failover_count_ >= 3) {
+  int max_failover = std::max(3, 5 - static_cast<int>(episode_history_.escape_attempts));
+  if (executive_failover_count_ >= max_failover) {
     legacy_fallback_mode_ = true;
     transitionExecutiveState(ExecutiveState::SEARCH, "FAILOVER->SEARCH legacy fallback");
     return executeSearchState(now, current_pos, current_yaw, final_res);
@@ -1066,6 +1493,12 @@ int ExplorationFSM::callActionPlanner()
 
   updateExplorationMemory(now, current_pos, current_yaw);
   updateObjectMemory(now);
+  const int current_exec_idx = executiveStateToIdx(executive_state_);
+  if (current_exec_idx >= 0 && current_exec_idx < 6)
+    state_diag_.state_steps[current_exec_idx]++;
+
+  ROS_WARN_THROTTLE(1.0, "[ActionPlanner] exec_state=%d legacy=%d failover=%d obj_mem=%d",
+      (int)executive_state_, legacy_fallback_mode_, executive_failover_count_, (int)object_memory_.size());
 
   int final_res = FINAL_RESULT::EXPLORE;
   int next_action = ACTION::STOP;
@@ -1086,12 +1519,20 @@ int ExplorationFSM::callActionPlanner()
       next_action = executeFailoverState(now, current_pos, current_yaw, final_res);
       break;
     case ExecutiveState::SUCCESS:
-      final_res = FINAL_RESULT::REACH_OBJECT;
-      next_action = ACTION::STOP;
+      final_res = FINAL_RESULT::SEARCH_OBJECT;
+      legacy_fallback_mode_ = true;
+      next_action = callLegacyPlannerStep(now, current_pos, current_yaw, final_res);
       break;
   }
 
-  if ((current_pos - last_pos).norm() < FSMConstants::STUCKING_DISTANCE &&
+  computeAdaptiveParams();
+  updateEpisodeHistory(current_pos);
+  if (adaptive_params_.state_diag_log_interval_steps > 0 && episode_history_.step_count > 0 &&
+      (episode_history_.step_count % adaptive_params_.state_diag_log_interval_steps) == 0) {
+    logStateDurationDiagnostics("periodic");
+  }
+
+  if ((current_pos - last_pos).norm() < adaptive_params_.stucking_distance &&
       prev_action == ACTION::MOVE_FORWARD) {
     fd_->stucking_action_count_++;
   }
@@ -1099,9 +1540,23 @@ int ExplorationFSM::callActionPlanner()
     fd_->stucking_action_count_ = 0;
   }
 
-  if (fd_->stucking_action_count_ >= FSMConstants::MAX_STUCKING_COUNT) {
-    final_res = FINAL_RESULT::STUCKING;
-    next_action = ACTION::STOP;
+  if (fd_->stucking_action_count_ >= adaptive_params_.max_stucking_count) {
+    episode_history_.escape_attempts++;
+    ROS_WARN("[Adaptive] FSE STUCKING detected (escape_attempts=%d)", episode_history_.escape_attempts);
+    
+    // Allow up to 5 escape attempts before giving up
+    if (episode_history_.escape_attempts < 5) {
+      fd_->stucking_action_count_ = 0;
+      int escape_action = (episode_history_.escape_attempts % 2 == 0) ? ACTION::TURN_LEFT : ACTION::TURN_RIGHT;
+      if (episode_history_.escape_attempts >= 3) {
+        escape_action = ACTION::MOVE_FORWARD;
+      }
+      ROS_WARN("[Adaptive] FSE escape action %d (attempt %d/5)", escape_action, episode_history_.escape_attempts);
+      next_action = escape_action;
+    } else {
+      final_res = FINAL_RESULT::STUCKING;
+      next_action = ACTION::STOP;
+    }
   }
 
   fd_->last_start_pos_ = fd_->start_pt_;
@@ -1128,7 +1583,7 @@ int ExplorationFSM::callActionPlanner()
 int ExplorationFSM::planNextBestAction(
     Vector2d current_pos, double current_yaw, const vector<Vector2d>& path, bool need_safety)
 {
-  const double local_distance = FSMConstants::LOCAL_DISTANCE;
+  const double local_distance = adaptive_params_.local_distance;
 
   // Update target position based on path and local distance
   Vector2d local_pos = selectLocalTarget(current_pos, path, local_distance);
@@ -1373,8 +1828,10 @@ void ExplorationFSM::habitatStateCallback(const std_msgs::Int32ConstPtr& msg)
 {
   if (msg->data == HABITAT_STATE::ACTION_FINISH && state_ == ROS_STATE::WAIT_ACTION_FINISH)
     transitState(PLAN_ACTION, "Habitat Finish Action");
-  if (msg->data == HABITAT_STATE::EPISODE_FINISH)
+  if (msg->data == HABITAT_STATE::EPISODE_FINISH) {
+    logStateDurationDiagnostics("episode_finish");
     init(nh_);
+  }
   return;
 }
 
@@ -1502,6 +1959,11 @@ void ExplorationFSM::confidenceThresholdCallback(const std_msgs::Float64ConstPtr
     return;
   fd_->have_confidence_ = true;
   expl_manager_->sdf_map_->object_map2d_->setConfidenceThreshold(msg->data);
+}
+
+void ExplorationFSM::itmScoreCallback(const std_msgs::Float64ConstPtr& msg)
+{
+  latest_itm_score_ = msg->data;
 }
 
 // Transition FSM state and log the change

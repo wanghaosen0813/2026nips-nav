@@ -178,6 +178,11 @@ private:
   double min_confidence_;    ///< Minimum confidence threshold for object acceptance
   double resolution_;        ///< Grid resolution in meters
   double leaf_size_;         ///< Voxel size for point cloud downsampling
+  size_t max_detected_cloud_points_;   ///< Hard cap per detected object cloud after filtering
+  size_t max_merged_cloud_points_;     ///< Hard cap per merged semantic cloud
+  size_t max_cluster_cells_;           ///< Hard cap for 2D cells stored in a cluster
+  size_t max_good_cells_;              ///< Hard cap for high-confidence cells stored in a cluster
+  size_t max_over_depth_points_;       ///< Hard cap for retained over-depth points
 
   // System integration
   SDFMap2D* sdf_map_;

@@ -34,47 +34,75 @@ import time
 from copy import deepcopy
 
 # Third-party library imports
-from hydra import initialize, compose
-import numpy as np
-import rospy
-from geometry_msgs.msg import PoseStamped
-from omegaconf import DictConfig
-from prettytable import PrettyTable
-from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import Int32, Int32MultiArray, Float32MultiArray, Float64
-import tqdm
+try:
+    from prettytable import PrettyTable
+except Exception:
+    PrettyTable = None
 
-# Habitat-related imports
-import habitat
-from habitat.config.default import patch_config
-from habitat.config.default_structured_configs import (
-    CollisionsMeasurementConfig,
-    FogOfWarConfig,
-    TopDownMapMeasurementConfig,
-)
-from habitat.sims.habitat_simulator.actions import HabitatSimActions
-from habitat.utils.visualizations.utils import (
-    images_to_video,
-    observations_to_image,
-    overlay_frame,
-)
+# Lazy heavy imports so A/B comparison can run without ROS/Habitat deps.
+IMPORT_ERROR = None
+try:
+    import numpy as np
+    import rospy
+    from geometry_msgs.msg import PoseStamped
+    from omegaconf import DictConfig
+    from sensor_msgs.msg import PointCloud2
+    from std_msgs.msg import Int32, Int32MultiArray, Float32MultiArray, Float64
+    import tqdm
 
-# ROS message imports
-from plan_env.msg import MultipleMasksWithConfidence
+    # Habitat-related imports
+    import habitat
+    from habitat.config.default import patch_config
+    from habitat.config.default_structured_configs import (
+        CollisionsMeasurementConfig,
+        FogOfWarConfig,
+        TopDownMapMeasurementConfig,
+    )
+    from habitat.sims.habitat_simulator.actions import HabitatSimActions
+    from habitat.utils.visualizations.utils import (
+        images_to_video,
+        observations_to_image,
+        overlay_frame,
+    )
 
-# Local project imports
-from basic_utils.failure_check.failure_check import check_failure, is_on_same_floor
-from basic_utils.object_point_cloud_utils.object_point_cloud import (
-    get_object_point_cloud,
-)
-from basic_utils.record_episode.read_record import read_record
-from basic_utils.record_episode.write_record import write_record
-from habitat2ros import habitat_publisher
-from llm.answer_reader.answer_reader import read_answer
-from params import HABITAT_STATE, ROS_STATE, ACTION, RESULT_TYPES
-from vlm.Labels import MP3D_ID_TO_NAME
-from vlm.utils.get_itm_message import get_itm_message_cosine
-from vlm.utils.get_object_utils import get_object
+    # ROS message imports
+    from plan_env.msg import MultipleMasksWithConfidence
+
+    # Local project imports
+    from basic_utils.failure_check.failure_check import check_failure, is_on_same_floor
+    from basic_utils.object_point_cloud_utils.object_point_cloud import (
+        get_object_point_cloud,
+    )
+    from basic_utils.record_episode.read_record import read_record
+    from basic_utils.record_episode.write_record import write_record
+    from habitat2ros import habitat_publisher
+    from llm.answer_reader.answer_reader import read_answer
+    from params import (
+        HABITAT_STATE,
+        ROS_STATE,
+        ACTION,
+        RESULT_TYPES,
+        FINAL_RESULT,
+        EXPL_RESULT,
+    )
+    from vlm.Labels import MP3D_ID_TO_NAME
+    from vlm.utils.get_itm_message import get_itm_message_cosine
+    from vlm.utils.get_object_utils import get_object
+except Exception as import_exc:
+    IMPORT_ERROR = import_exc
+    DictConfig = object
+    RESULT_TYPES = [
+        "success",
+        "infeasible",
+        "no frontier",
+        "false positive",
+        "stepout true negative",
+        "stepout feasible",
+        "stucking",
+        "[no frontier] false negative",
+        "[stucking] false negative",
+        "[stepout] false negative",
+    ]
 
 
 def publish_int32(publisher, data):
@@ -211,6 +239,136 @@ def append_missing_scene_episode(
         )
 
 
+def _load_episode_metrics_by_key(metrics_csv_path):
+    """Load episode metrics keyed by (scene_id, episode_id)."""
+    if not os.path.exists(metrics_csv_path):
+        raise FileNotFoundError(f"Metrics file not found: {metrics_csv_path}")
+
+    rows_by_key = {}
+    with open(metrics_csv_path, "r", encoding="utf-8") as csv_file:
+        reader = csv.DictReader(csv_file)
+        for row in reader:
+            key = (row.get("scene_id", ""), str(row.get("episode_id", "")))
+            if key[0] == "" or key[1] == "":
+                continue
+            rows_by_key[key] = row
+    return rows_by_key
+
+
+def _load_episode_subset_keys(subset_file_path):
+    """Load optional episode subset file with 'scene_id,episode_id' or 'episode_id' per line."""
+    if subset_file_path is None or subset_file_path == "":
+        return None
+    if not os.path.exists(subset_file_path):
+        raise FileNotFoundError(f"Subset file not found: {subset_file_path}")
+
+    subset_keys = set()
+    with open(subset_file_path, "r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if raw == "" or raw.startswith("#"):
+                continue
+            if "," in raw:
+                scene_id, epi_id = raw.split(",", 1)
+                subset_keys.add((scene_id.strip(), epi_id.strip()))
+            else:
+                # wildcard scene: only constrain episode_id
+                subset_keys.add(("*", raw.strip()))
+    return subset_keys
+
+
+def run_ab_comparison(baseline_csv, candidate_csv, subset_file=""):
+    """Compare baseline and candidate metrics on the same episode subset."""
+    baseline_rows = _load_episode_metrics_by_key(baseline_csv)
+    candidate_rows = _load_episode_metrics_by_key(candidate_csv)
+    subset_keys = _load_episode_subset_keys(subset_file)
+
+    shared_keys = set(baseline_rows.keys()) & set(candidate_rows.keys())
+    if subset_keys is not None:
+        filtered_keys = set()
+        subset_by_episode = {k[1] for k in subset_keys if k[0] == "*"}
+        for key in shared_keys:
+            if key in subset_keys or key[1] in subset_by_episode:
+                filtered_keys.add(key)
+        shared_keys = filtered_keys
+
+    if len(shared_keys) == 0:
+        raise ValueError("No shared episodes found between baseline/candidate for the given subset.")
+
+    def summarize(rows, keys):
+        total = len(keys)
+        success = 0
+        stepout_feasible = 0
+        stucking = 0
+        for key in keys:
+            result_text = rows[key].get("result_text", "")
+            if result_text == "success":
+                success += 1
+            if result_text == "stepout feasible":
+                stepout_feasible += 1
+            if result_text == "stucking":
+                stucking += 1
+        return {
+            "total": total,
+            "success": success,
+            "stepout_feasible": stepout_feasible,
+            "stucking": stucking,
+            "success_rate": success / total,
+            "stepout_feasible_rate": stepout_feasible / total,
+            "stucking_rate": stucking / total,
+        }
+
+    base = summarize(baseline_rows, shared_keys)
+    cand = summarize(candidate_rows, shared_keys)
+
+    print("\n[A/B Comparison] shared_subset_episodes =", len(shared_keys))
+    if PrettyTable is not None:
+        table = PrettyTable(["Metric", "Baseline", "Candidate", "Delta(C-B)"])
+        table.add_row(["Episodes", base["total"], cand["total"], cand["total"] - base["total"]])
+        table.add_row(
+            [
+                "Success Rate",
+                f'{base["success_rate"]*100:.2f}%',
+                f'{cand["success_rate"]*100:.2f}%',
+                f'{(cand["success_rate"]-base["success_rate"])*100:+.2f}%',
+            ]
+        )
+        table.add_row(
+            [
+                "Stepout Feasible Rate",
+                f'{base["stepout_feasible_rate"]*100:.2f}%',
+                f'{cand["stepout_feasible_rate"]*100:.2f}%',
+                f'{(cand["stepout_feasible_rate"]-base["stepout_feasible_rate"])*100:+.2f}%',
+            ]
+        )
+        table.add_row(
+            [
+                "Stucking Rate",
+                f'{base["stucking_rate"]*100:.2f}%',
+                f'{cand["stucking_rate"]*100:.2f}%',
+                f'{(cand["stucking_rate"]-base["stucking_rate"])*100:+.2f}%',
+            ]
+        )
+        print(table)
+    else:
+        print(
+            "Success Rate: "
+            f'baseline={base["success_rate"]*100:.2f}% candidate={cand["success_rate"]*100:.2f}% '
+            f'delta={(cand["success_rate"]-base["success_rate"])*100:+.2f}%'
+        )
+        print(
+            "Stepout Feasible Rate: "
+            f'baseline={base["stepout_feasible_rate"]*100:.2f}% '
+            f'candidate={cand["stepout_feasible_rate"]*100:.2f}% '
+            f'delta={(cand["stepout_feasible_rate"]-base["stepout_feasible_rate"])*100:+.2f}%'
+        )
+        print(
+            "Stucking Rate: "
+            f'baseline={base["stucking_rate"]*100:.2f}% candidate={cand["stucking_rate"]*100:.2f}% '
+            f'delta={(cand["stucking_rate"]-base["stucking_rate"])*100:+.2f}%'
+        )
+
+
 def signal_handler(sig, frame):
     """Handle Ctrl+C signal for graceful shutdown"""
     print("Ctrl+C detected! Shutting down...")
@@ -266,9 +424,33 @@ def _parse_dataset_arg():
         default="hm3dv2",
         help="Choose dataset: hm3dv1, hm3dv2 or mp3d (default: hm3dv2)",
     )
+    parser.add_argument(
+        "--ab_compare",
+        action="store_true",
+        help="Run lightweight A/B comparison from two episode_metrics.csv files and exit.",
+    )
+    parser.add_argument(
+        "--ab_baseline_csv",
+        type=str,
+        default="",
+        help="Path to baseline episode_metrics.csv for --ab_compare.",
+    )
+    parser.add_argument(
+        "--ab_candidate_csv",
+        type=str,
+        default="",
+        help="Path to candidate episode_metrics.csv for --ab_compare.",
+    )
+    parser.add_argument(
+        "--ab_subset_file",
+        type=str,
+        default="",
+        help="Optional episode subset file for --ab_compare. "
+        "Line format: 'scene_id,episode_id' or 'episode_id'.",
+    )
     # Keep unknown so users can still pass Hydra-style overrides (e.g., key=value)
     args, unknown = parser.parse_known_args()
-    return args.dataset, unknown
+    return args, unknown
 
 
 def main(cfg: DictConfig) -> None:
@@ -410,6 +592,8 @@ def main(cfg: DictConfig) -> None:
         # Initialize episode variables
         pass_object = 0.0
         near_object = 0.0
+        final_state = FINAL_RESULT.EXPLORE
+        expl_result = EXPL_RESULT.EXPLORATION
         global_action = None
         force_stop_next_step = False
         cld_with_score_msg = MultipleMasksWithConfidence()
@@ -583,17 +767,26 @@ def main(cfg: DictConfig) -> None:
 
         print("Agent is ready to go!!!!")
 
+        startup_unblock_sent = False
+        if ros_state == ROS_STATE.WAIT_ACTION_FINISH and global_action is None:
+            print("[Startup Sync] Planner is waiting for ACTION_FINISH before first action; sending one unblock.")
+            publish_int32(state_pub, HABITAT_STATE.ACTION_FINISH)
+            startup_unblock_sent = True
+
+        # Early infeasibility check - detect before entering main loop
+        is_feasible = 0
+        for goal in env.current_episode.goals:
+            height = goal.position[1]
+            is_feasible += is_on_same_floor(
+                height=height, episode=env.current_episode
+            )
+        
+        early_infeasible = (is_feasible == 0)
+        if early_infeasible:
+            print(f"[Early Detection] Episode infeasible - target on different floor, skipping navigation")
+
         rate = rospy.Rate(10)
-        while not rospy.is_shutdown() and not env.episode_over:
-            # Skip episode if target is not on the same floor
-            is_feasible = 0
-            for goal in env.current_episode.goals:
-                height = goal.position[1]
-                is_feasible += is_on_same_floor(
-                    height=height, episode=env.current_episode
-                )
-            if not is_feasible:
-                break
+        while not rospy.is_shutdown() and not env.episode_over and not early_infeasible:
 
             # Parse action from decision system
             action = None
@@ -622,6 +815,16 @@ def main(cfg: DictConfig) -> None:
                 global_action = None
 
             if action is None:
+                if (
+                    not startup_unblock_sent
+                    and count_steps == 0
+                    and ros_state == ROS_STATE.WAIT_ACTION_FINISH
+                    and global_action is None
+                ):
+                    print("[Startup Sync] No first action received yet; sending ACTION_FINISH unblock.")
+                    publish_int32(state_pub, HABITAT_STATE.ACTION_FINISH)
+                    startup_unblock_sent = True
+                rate.sleep()
                 continue
 
             count_steps += 1
@@ -711,6 +914,12 @@ def main(cfg: DictConfig) -> None:
                 near_object,
             )
 
+        print(
+            f"Episode end states: final_state={final_state}, "
+            f"expl_result={expl_result}, near_object={near_object}, "
+            f"count_steps={count_steps}"
+        )
+
         if result_text in result_counts:
             result_counts[result_text] += 1
 
@@ -721,23 +930,10 @@ def main(cfg: DictConfig) -> None:
         distance_to_goal_all += distance_to_goal
         distance_to_goal_reward_all += distance_to_goal_reward
 
-        # Generate video file
         scene_id = env.current_episode.scene_id
         episode_id = env.current_episode.episode_id
         video_name = f"{os.path.basename(scene_id)}_{episode_id}"
         time_spend = time.time() - start_time + last_time
-
-        img2video_output_path = os.path.join(video_output_path, result_text)
-
-        if flag_once:
-            img2video_output_path = "videos"
-            video_name = "video_once"
-
-        if need_video:
-            images_to_video(
-                vis_frames, img2video_output_path, video_name, fps=6, quality=9
-            )
-        vis_frames.clear()
 
         # Display average performance metrics
         table1 = PrettyTable(["Metric", "Average"])
@@ -825,6 +1021,17 @@ def main(cfg: DictConfig) -> None:
         record_data.extend(result_list)
         publish_float32_array(record_pub, record_data)
 
+        # Generate video after metrics are persisted so result files exist even if encoding stalls.
+        img2video_output_path = os.path.join(video_output_path, result_text)
+        if flag_once:
+            img2video_output_path = "videos"
+            video_name = "video_once"
+        if need_video:
+            images_to_video(
+                vis_frames, img2video_output_path, video_name, fps=6, quality=9
+            )
+        vis_frames.clear()
+
         if flag_once:
             break
 
@@ -837,12 +1044,31 @@ def main(cfg: DictConfig) -> None:
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, signal_handler)
-    rospy.init_node("habitat_eval_node", anonymous=True)
-
     try:
-        dataset, overrides = _parse_dataset_arg()
-        cfg_name = f"habitat_eval_{dataset}"
+        cli_args, overrides = _parse_dataset_arg()
+        if cli_args.ab_compare:
+            if cli_args.ab_baseline_csv == "" or cli_args.ab_candidate_csv == "":
+                raise ValueError(
+                    "--ab_compare requires both --ab_baseline_csv and --ab_candidate_csv"
+                )
+            run_ab_comparison(
+                cli_args.ab_baseline_csv,
+                cli_args.ab_candidate_csv,
+                cli_args.ab_subset_file,
+            )
+            raise SystemExit(0)
+
+        if IMPORT_ERROR is not None:
+            raise RuntimeError(
+                f"Runtime dependencies missing for Habitat evaluation mode: {IMPORT_ERROR}"
+            )
+
+        signal.signal(signal.SIGINT, signal_handler)
+        rospy.init_node("habitat_eval_node", anonymous=True)
+
+        from hydra import initialize, compose
+
+        cfg_name = f"habitat_eval_{cli_args.dataset}"
         # Compose the chosen config and pass through extra Hydra overrides
         with initialize(version_base=None, config_path="config"):
             cfg = compose(config_name=cfg_name, overrides=overrides)
