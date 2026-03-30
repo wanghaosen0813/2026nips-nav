@@ -53,6 +53,7 @@ from habitat.utils.visualizations.utils import (
 from plan_env.msg import MultipleMasksWithConfidence
 
 # Local project imports
+from data_path_utils import adapt_habitat_data_layout
 from habitat2ros import habitat_publisher
 from vlm.utils.get_object_utils import get_object
 from vlm.utils.get_itm_message import get_itm_message_cosine
@@ -142,6 +143,7 @@ def main(cfg: DictConfig) -> None:
     label_list = []
     llm_answer = []
 
+    cfg = adapt_habitat_data_layout(cfg)
     cfg = patch_config(cfg)
     env_count = 0 if cfg.test_epi_num == -1 else cfg.test_epi_num
     detector_cfg = cfg.detector

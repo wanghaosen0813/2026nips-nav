@@ -64,6 +64,67 @@ void ExplorationManager::initialize(ros::NodeHandle& nh)
   ROS_INFO("[ExplorationManager] KinoAstar and GCopter initialized for real-world mode");
 }
 
+void ExplorationManager::invalidatePathCache()
+{
+  path_cache_.clear();
+}
+
+bool ExplorationManager::searchPathCached(const Vector2d& start, const Vector2d& goal, int mode,
+    double success_dist, double max_search_time, int safety_mode, Eigen::Vector2d& refined_pos,
+    std::vector<Eigen::Vector2d>& refined_path)
+{
+  refined_path.clear();
+  if (!sdf_map_->isInMap(start) || !sdf_map_->isInMap(goal))
+    return false;
+
+  Eigen::Vector2i start_idx, goal_idx;
+  sdf_map_->posToIndex(start, start_idx);
+  sdf_map_->posToIndex(goal, goal_idx);
+  PathCacheKey key;
+  key.start_idx = start_idx;
+  key.goal_idx = goal_idx;
+  key.mode = mode;
+
+  auto cached = path_cache_.find(key);
+  if (cached != path_cache_.end()) {
+    if (!cached->second.reachable)
+      return false;
+    refined_pos = cached->second.refined_pos;
+    refined_path = cached->second.path;
+    return !refined_path.empty();
+  }
+
+  path_finder_->reset();
+  CachedPathResult result;
+  if (path_finder_->astarSearch(start, goal, success_dist, max_search_time, safety_mode) ==
+      Astar2D::REACH_END) {
+    result.reachable = true;
+    result.refined_pos = goal;
+    result.path = path_finder_->getPath();
+  }
+
+  path_cache_[key] = result;
+  if (!result.reachable || result.path.empty())
+    return false;
+
+  refined_pos = result.refined_pos;
+  refined_path = result.path;
+  return true;
+}
+
+bool ExplorationManager::searchFrontierPath(const Vector2d& start, const Vector2d& end,
+    Eigen::Vector2d& refined_pos, std::vector<Eigen::Vector2d>& refined_path)
+{
+  return searchPathCached(start, end, PATH_MODE_FRONTIER, 0.25, 0.01, Astar2D::SAFETY_MODE::NORMAL,
+      refined_pos, refined_path);
+}
+
+const ObjectCluster* ExplorationManager::getNearestObjectCluster(
+    const Vector2d& pos, int preferred_label) const
+{
+  return object_map2d_->getNearestCluster(pos, preferred_label);
+}
+
 int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw)
 {
   Vector2d pos2d = Vector2d(pos(0), pos(1));
@@ -75,9 +136,10 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
   ed_->next_best_path_.clear();
   vector<pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>> object_clouds;
   sdf_map_->object_map2d_->getTopConfidenceObjectCloud(object_clouds);
+  const bool has_confident_object_cloud = !object_clouds.empty();
 
   // ==================== Navigation Mode: High-Confidence Objects ====================
-  if (!object_clouds.empty()) {
+  if (has_confident_object_cloud) {
     ROS_WARN("[Navigation Mode] Get object_cloud num = %ld", object_clouds.size());
 
     // Try to find path to each detected object in order of confidence
@@ -88,7 +150,7 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
   }
 
   // ==================== Navigation Mode: Over-Depth Objects ====================
-  if (!object_map2d_->over_depth_object_cloud_->points.empty()) {
+  if (!has_confident_object_cloud && !object_map2d_->over_depth_object_cloud_->points.empty()) {
     ROS_WARN("[Navigation Mode (Over Depth)] Get over depth object cloud");
     if (searchObjectPath(
             pos, object_map2d_->over_depth_object_cloud_, ed_->next_pos_, ed_->next_best_path_))
@@ -144,7 +206,7 @@ int ExplorationManager::planNextBestPoint(const Vector3d& pos, const double& yaw
       if (!object_map2d_->over_depth_object_cloud_->points.empty())
         last_over_depth_object_cloud = object_map2d_->over_depth_object_cloud_;
 
-      if (!last_over_depth_object_cloud->points.empty() &&
+      if (object_clouds.empty() && !last_over_depth_object_cloud->points.empty() &&
           searchObjectPathExtreme(
               pos, last_over_depth_object_cloud, ed_->next_pos_, ed_->next_best_path_)) {
         return SEARCH_EXTREME;
@@ -298,33 +360,44 @@ void ExplorationManager::findClosestFrontierPolicy(Vector2d cur_pos, vector<Vect
 {
   next_best_path.clear();
 
-  // Sort frontiers by Euclidean distance for efficient processing
-  std::sort(frontiers.begin(), frontiers.end(), [&cur_pos](const Vector2d& a, const Vector2d& b) {
-    return (a - cur_pos).norm() < (b - cur_pos).norm();
-  });
+  double best_score = -std::numeric_limits<double>::max();
 
-  double min_len = std::numeric_limits<double>::max();
-
-  // Find the frontier with shortest actual path length
   for (int i = 0; i < (int)frontiers.size(); i++) {
-    // Skip if Euclidean distance already exceeds best path length
-    if ((frontiers[i] - cur_pos).norm() >= min_len)
-      continue;
-
     std::vector<Eigen::Vector2d> tmp_path;
     Eigen::Vector2d tmp_pos;
 
-    // Attempt path planning to this frontier
     if (!searchFrontierPath(cur_pos, frontiers[i], tmp_pos, tmp_path))
       continue;
 
-    // Update best solution if this path is shorter
-    double len = Astar2D::pathLength(tmp_path);
-    if (len < min_len) {
-      min_len = len;
+    double path_len = Astar2D::pathLength(tmp_path);
+
+    double info_gain = 1.0;
+    int num = std::min((int)ed_->frontier_averages_.size(), (int)ed_->frontiers_.size());
+    for (int j = 0; j < num; ++j) {
+      if ((ed_->frontier_averages_[j] - frontiers[i]).norm() < 0.1) {
+        info_gain = static_cast<double>(ed_->frontiers_[j].size());
+        break;
+      }
+    }
+
+    double efficiency = info_gain / (path_len + 1.0);
+    double semantic_value = sdf_map_->value_map_->getValue(frontiers[i]);
+    double semantic_bonus = semantic_value * semantic_weight_;
+    double score = efficiency + semantic_bonus;
+
+    ROS_INFO_THROTTLE(2.0, "[FrontierScore] i=%d pos=(%.2f,%.2f) path=%.2f gain=%.0f eff=%.3f sem=%.3f score=%.3f",
+        i, frontiers[i](0), frontiers[i](1), path_len, info_gain, efficiency, semantic_bonus, score);
+
+    if (score > best_score) {
+      best_score = score;
       next_best_pos = tmp_pos;
       next_best_path = tmp_path;
     }
+  }
+
+  if (!next_best_path.empty()) {
+    ROS_WARN_THROTTLE(2.0, "[FrontierScore] BEST pos=(%.2f,%.2f) score=%.3f out of %d frontiers",
+        next_best_pos(0), next_best_pos(1), best_score, (int)frontiers.size());
   }
 }
 
@@ -356,9 +429,11 @@ void ExplorationManager::findTSPTourPolicy(Vector2d cur_pos, vector<Vector2d> fr
 
 double ExplorationManager::computePathCost(const Vector2d& pos1, const Vector2d& pos2)
 {
-  path_finder_->reset();
-  if (path_finder_->astarSearch(pos1, pos2, 0.25, 0.002) == Astar2D::REACH_END)
-    return Astar2D::pathLength(path_finder_->getPath());
+  Vector2d refined_pos;
+  vector<Vector2d> path;
+  if (searchPathCached(pos1, pos2, PATH_MODE_FRONTIER, 0.25, 0.002, Astar2D::SAFETY_MODE::NORMAL,
+          refined_pos, path))
+    return Astar2D::pathLength(path);
   return 10000.0;
 }
 
@@ -507,10 +582,10 @@ bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d
     Eigen::Vector2d& refined_pos, std::vector<Eigen::Vector2d>& refined_path,
     const std::string& debug_msg)
 {
-  path_finder_->reset();
-  if (path_finder_->astarSearch(start2d, object_pose, distance, max_search_time) ==
-      Astar2D::REACH_END) {
-    std::vector<Eigen::Vector2d> path = path_finder_->getPath();
+  Vector2d tmp_refined_pos;
+  std::vector<Eigen::Vector2d> path;
+  if (searchPathCached(start2d, object_pose, PATH_MODE_OBJECT, distance, max_search_time,
+          Astar2D::SAFETY_MODE::NORMAL, tmp_refined_pos, path)) {
     Vector2d tmp_pos(-1000.0, -1000.0);
 
     // Find valid position along the path (from end to start)
@@ -524,10 +599,8 @@ bool ExplorationManager::trySearchObjectPathWithDistance(const Vector2d& start2d
     }
 
     // Search path to the valid position
-    path_finder_->reset();
-    if (path_finder_->astarSearch(start2d, tmp_pos, 0.2, max_search_time) == Astar2D::REACH_END) {
-      refined_path = path_finder_->getPath();
-      refined_pos = tmp_pos;
+    if (searchPathCached(start2d, tmp_pos, PATH_MODE_OBJECT, 0.2, max_search_time,
+            Astar2D::SAFETY_MODE::NORMAL, refined_pos, refined_path)) {
       if (!debug_msg.empty()) {
         ROS_WARN("%s", debug_msg.c_str());
       }

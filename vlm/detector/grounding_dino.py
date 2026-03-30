@@ -1,12 +1,17 @@
 from typing import Optional
+from pathlib import Path
 
 import numpy as np
 import torch
 import torchvision.transforms.functional as F
-import groundingdino.datasets.transforms as T
 from vlm.detector.detections import ObjectDetections
 
 from ..server_wrapper import ServerMixin, host_model, send_request, str_to_image
+
+try:
+    from ultralytics import YOLOWorld as UltralyticsYOLOWorld
+except ModuleNotFoundError:
+    UltralyticsYOLOWorld = None
 
 try:
     from groundingdino.util.inference import load_model, predict
@@ -17,6 +22,8 @@ except ModuleNotFoundError:
 
 GROUNDING_DINO_CONFIG = "GroundingDINO/groundingdino/config/GroundingDINO_SwinT_OGC.py"
 GROUNDING_DINO_WEIGHTS = "data/groundingdino_swint_ogc.pth"
+YOLO_WORLD_WEIGHTS = "yolov8s-world.pt"
+YOLO_WORLD_MIN_BYTES = 20 * 1024 * 1024
 CLASSES = "chair . person . dog ."  # Default classes. Can be overridden at inference.
 
 
@@ -28,10 +35,69 @@ class GroundingDINO:
         caption: str = CLASSES,
         device: torch.device = torch.device("cuda"),
     ):
-        self.model = load_model(
-            model_config_path=config_path, model_checkpoint_path=weights_path
-        ).to(device)
         self.caption = caption
+        self.backend = "grounding_dino"
+        weight_path = Path(YOLO_WORLD_WEIGHTS)
+        yolo_world_ready = (
+            UltralyticsYOLOWorld is not None
+            and weight_path.exists()
+            and weight_path.stat().st_size >= YOLO_WORLD_MIN_BYTES
+        )
+        if yolo_world_ready:
+            try:
+                self.model = UltralyticsYOLOWorld(YOLO_WORLD_WEIGHTS)
+                self.backend = "yolo_world"
+            except Exception as exc:
+                print(f"YOLO-World init failed, fallback to GroundingDINO: {exc}")
+                self.model = None
+        elif UltralyticsYOLOWorld is not None:
+            size = weight_path.stat().st_size if weight_path.exists() else 0
+            print(
+                f"YOLO-World weights not ready (size={size}), fallback to GroundingDINO."
+            )
+        if self.backend != "yolo_world":
+            self.model = load_model(
+                model_config_path=config_path, model_checkpoint_path=weights_path
+            ).to(device)
+
+    def _predict_yolo_world(
+        self,
+        image: np.ndarray,
+        caption: str,
+        box_threshold: float,
+    ) -> ObjectDetections:
+        classes = [item.strip() for item in caption.split(".") if item.strip()]
+        # Keep order stable while removing duplicates.
+        classes = list(dict.fromkeys(classes))
+        if not classes:
+            classes = ["object"]
+        self.model.set_classes(classes)
+        results = self.model.predict(
+            source=image,
+            conf=max(0.01, box_threshold),
+            verbose=False,
+        )
+        result = results[0]
+        if result.boxes is None or len(result.boxes) == 0:
+            return ObjectDetections(
+                torch.empty((0, 4), dtype=torch.float32),
+                torch.empty((0,), dtype=torch.float32),
+                [],
+                image_source=image,
+                fmt="xyxy",
+            )
+
+        boxes = result.boxes.xyxy.detach().cpu().to(torch.float32)
+        boxes[:, [0, 2]] /= float(image.shape[1])
+        boxes[:, [1, 3]] /= float(image.shape[0])
+        logits = result.boxes.conf.detach().cpu().to(torch.float32)
+        cls_ids = result.boxes.cls.detach().cpu().to(torch.int64).tolist()
+        names = result.names
+        phrases = [
+            names[int(idx)] if isinstance(names, dict) else names[int(idx)]
+            for idx in cls_ids
+        ]
+        return ObjectDetections(boxes, logits, phrases, image_source=image, fmt="xyxy")
 
     def predict(
         self,
@@ -62,7 +128,13 @@ class GroundingDINO:
             caption_to_use = self.caption
         else:
             caption_to_use = caption
-        print("GroundingDINO is detecting. Caption:", caption_to_use)
+        print(f"{self.backend} is detecting. Caption:", caption_to_use)
+        if self.backend == "yolo_world":
+            return self._predict_yolo_world(
+                image=image,
+                caption=caption_to_use,
+                box_threshold=box_threshold or 0.25,
+            )
         with torch.inference_mode():
             boxes, logits, phrases = predict(
                 model=self.model,

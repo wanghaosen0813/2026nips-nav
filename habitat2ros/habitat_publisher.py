@@ -1,12 +1,65 @@
 import rospy
 from sensor_msgs.msg import Image
 from nav_msgs.msg import Odometry
-from cv_bridge import CvBridge
 from geometry_msgs.msg import Pose, Quaternion, Point, PoseStamped
-from tf.transformations import quaternion_from_euler
 from habitat.core.simulator import Observations
 import numpy as np
 from copy import deepcopy
+
+try:
+    from cv_bridge import CvBridge
+except ModuleNotFoundError:
+    class CvBridge:
+        """Minimal fallback for eval mode when cv_bridge is unavailable."""
+
+        _dtype_to_cv = {
+            "uint8": "8U",
+            "int8": "8S",
+            "uint16": "16U",
+            "int16": "16S",
+            "int32": "32S",
+            "float32": "32F",
+            "float64": "64F",
+        }
+
+        def cv2_to_imgmsg(self, cvim, encoding="passthrough"):
+            if not isinstance(cvim, np.ndarray):
+                raise TypeError("Expected numpy.ndarray")
+
+            msg = Image()
+            msg.height = int(cvim.shape[0])
+            msg.width = int(cvim.shape[1])
+            if cvim.ndim == 2:
+                channels = 1
+            else:
+                channels = int(cvim.shape[2])
+
+            if encoding == "passthrough":
+                dtype_name = cvim.dtype.name
+                if dtype_name not in self._dtype_to_cv:
+                    raise TypeError(f"Unsupported dtype for fallback CvBridge: {dtype_name}")
+                msg.encoding = f"{self._dtype_to_cv[dtype_name]}C{channels}"
+            else:
+                msg.encoding = encoding
+            msg.is_bigendian = bool(cvim.dtype.byteorder == ">")
+            msg.data = cvim.tobytes()
+            msg.step = int(cvim.dtype.itemsize * channels * msg.width)
+            return msg
+
+
+def quaternion_from_euler(roll, pitch, yaw):
+    cr = np.cos(roll * 0.5)
+    sr = np.sin(roll * 0.5)
+    cp = np.cos(pitch * 0.5)
+    sp = np.sin(pitch * 0.5)
+    cy = np.cos(yaw * 0.5)
+    sy = np.sin(yaw * 0.5)
+
+    x = sr * cp * cy - cr * sp * sy
+    y = cr * sp * cy + sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    w = cr * cp * cy + sr * sp * sy
+    return (x, y, z, w)
 
 
 class ROSPublisher:

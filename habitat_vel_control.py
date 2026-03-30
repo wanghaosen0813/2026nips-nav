@@ -10,6 +10,7 @@ from habitat.sims.habitat_simulator.actions import HabitatSimActions
 from omegaconf import DictConfig
 from habitat.config.default import patch_config
 import hydra  # noqa
+from data_path_utils import adapt_habitat_data_layout
 from habitat2ros import habitat_publisher
 import rospy
 from copy import deepcopy
@@ -79,6 +80,7 @@ def main(cfg: DictConfig) -> None:
     }
 
 
+    cfg = adapt_habitat_data_layout(cfg)
     cfg = patch_config(cfg)
     env_count = cfg.test_epi_num
     print(env_count)
@@ -154,6 +156,7 @@ def main(cfg: DictConfig) -> None:
     )
     # Publish the target label so other nodes can subscribe
     label_pub = rospy.Publisher("/detector/label", String, queue_size=1, latch=True)
+    room_hint_pub = rospy.Publisher("/detector/room_hint", String, queue_size=1, latch=True)
 
     print("Agent stepping around inside environment.")
 
@@ -166,6 +169,7 @@ def main(cfg: DictConfig) -> None:
     # Publish the selected label so external nodes (e.g. real-world node) can receive it
     try:
         label_pub.publish(String(data=label))
+        room_hint_pub.publish(String(data="everywhere"))
         rospy.loginfo("Published target label: %s", label)
     except Exception as e:
         print(f"Failed to publish label: {e}")

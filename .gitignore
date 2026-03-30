@@ -9,6 +9,8 @@ __pycache__/
 
 build
 devel
+build_ros311/
+devel_ros311/
 lockfiles
 
 .catkin_workspace
@@ -28,4 +30,13 @@ bag
 wandb
 logs/
 MobileSAM/
-
+tmp_*/
+.tmp_*/
+.tmp_*
+debug_lists/
+*.pt
+failed_*.txt
+cursor_cursor_baseline_values_verificat.md
+1
+ros_py39_shim/*
+!ros_py39_shim/.gitkeep

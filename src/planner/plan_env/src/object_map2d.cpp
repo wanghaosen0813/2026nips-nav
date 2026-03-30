@@ -11,6 +11,7 @@
  */
 
 #include <plan_env/object_map2d.h>
+#include <limits>
 
 namespace apexnav_planner {
 ObjectMap2D::ObjectMap2D(SDFMap2D* sdf_map, ros::NodeHandle& nh)
@@ -144,6 +145,14 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
     ROS_WARN("[ObjectMap2D] Skip search for out-of-range label=%d", label);
     return -1;
   }
+  if (object_cloud->points.size() < 6 ||
+      (label == 0 && detected_object.score < 0.20 && object_cloud->points.size() < 20) ||
+      (detected_object.score < 0.10 && object_cloud->points.size() < 12)) {
+    ROS_INFO_THROTTLE(2.0,
+        "[ObjectMap2D] Skip tiny/low-quality cloud label=%d score=%.2f pts=%zu", label,
+        detected_object.score, object_cloud->points.size());
+    return -1;
+  }
 
   // Initialize clustering analysis variables
   int point_num = object_cloud->points.size();
@@ -222,6 +231,23 @@ int ObjectMap2D::searchSingleObjectCluster(const DetectedObject& detected_object
   }
 
   // Either merge with existing cluster or create new one
+  if (obj_idx != -1) {
+    const auto& existing_object = objects_[obj_idx];
+    const int best_label = existing_object.best_label_;
+    if (best_label >= 0 && best_label != label) {
+      const double best_score = existing_object.confidence_scores_[best_label];
+      const int best_obs = existing_object.observation_nums_[best_label];
+      const bool strong_existing_label =
+          best_obs >= min_observation_num_ &&
+          best_score >= std::max(0.28, detected_object.score + 0.08);
+      if (strong_existing_label) {
+        ROS_WARN_THROTTLE(1.0,
+            "[ObjectMap2D] keep label-pure cluster=%d best_label=%d best_score=%.2f incoming_label=%d incoming_score=%.2f",
+            obj_idx, best_label, best_score, label, detected_object.score);
+        obj_idx = -1;
+      }
+    }
+  }
   if (obj_idx != -1) {
     mergeCellsIntoObjectCluster(obj_idx, object_point2Ds, detected_object);
   }
@@ -426,7 +452,6 @@ void ObjectMap2D::mergeCellsIntoObjectCluster(const int& merged_object_id,
         }
       }
     }
-    ROS_ERROR("merged_object good cells size = %ld", merged_object.good_cells_.size());
   }
 
   // Recompute spatial properties
@@ -567,11 +592,41 @@ void ObjectMap2D::getObjects(
   clusters.clear();
   averages.clear();
   labels.clear();
-  for (auto object : objects_) {
+  for (const auto& object : objects_) {
     clusters.push_back(object.cells_);
     averages.push_back(object.average_);
     labels.push_back(object.best_label_);
   }
+}
+
+const ObjectCluster* ObjectMap2D::getNearestCluster(const Vector2d& pos, int preferred_label) const
+{
+  const ObjectCluster* best_cluster = nullptr;
+  double best_dist = std::numeric_limits<double>::max();
+  for (const auto& object : objects_) {
+    if (preferred_label >= 0 && object.best_label_ != preferred_label)
+      continue;
+    if (object.cells_.empty())
+      continue;
+    const double dist = (object.average_ - pos).norm();
+    if (dist < best_dist) {
+      best_dist = dist;
+      best_cluster = &object;
+    }
+  }
+  if (best_cluster != nullptr || preferred_label < 0)
+    return best_cluster;
+
+  for (const auto& object : objects_) {
+    if (object.cells_.empty())
+      continue;
+    const double dist = (object.average_ - pos).norm();
+    if (dist < best_dist) {
+      best_dist = dist;
+      best_cluster = &object;
+    }
+  }
+  return best_cluster;
 }
 
 void ObjectMap2D::getObjectBoxes(vector<pair<Eigen::Vector2d, Eigen::Vector2d>>& boxes)

@@ -218,7 +218,7 @@ void MapROS::detectedObjectCloudCallback(const plan_env::MultipleMasksWithConfid
     // Skip objects that are entirely beyond valid depth range
     if (single_object_cloud->points.empty()) {
       if (!over_depth_object_cloud->points.empty()) {
-        ROS_ERROR("Have all over depth object cloud!!!!");
+        ROS_WARN_THROTTLE(5.0, "Have all over depth object cloud!!!!");
         if (map_->object_map2d_->over_depth_object_cloud_->points.size() < max_over_depth_points) {
           const size_t remain = max_over_depth_points - map_->object_map2d_->over_depth_object_cloud_->points.size();
           const size_t copy_num = std::min(remain, over_depth_object_cloud->points.size());
@@ -231,10 +231,19 @@ void MapROS::detectedObjectCloudCallback(const plan_env::MultipleMasksWithConfid
       continue;
     }
 
+    if (single_object_cloud->points.size() < 8 ||
+        (label == 0 && confidence_score < 0.20 && single_object_cloud->points.size() < 24) ||
+        (confidence_score < 0.10 && single_object_cloud->points.size() < 16)) {
+      ROS_INFO_THROTTLE(2.0,
+          "[MapROS] Skip tiny/low-quality cloud before DBSCAN label=%d score=%.2f pts=%zu",
+          label, confidence_score, single_object_cloud->points.size());
+      continue;
+    }
+
     // Apply DBSCAN clustering to remove noise and outliers
     single_object_cloud = dbscan(single_object_cloud, 0.12f, 10);
     if (single_object_cloud == nullptr) {
-      ROS_ERROR("After DBSCAN, no point cloud cluster!!");
+      ROS_INFO_THROTTLE(2.0, "After DBSCAN, no point cloud cluster!!");
       continue;
     }
 
@@ -601,7 +610,7 @@ PointCloud3D::Ptr MapROS::dbscan(const PointCloud3D::Ptr& cloud, double eps, int
 
   // Return null if no clusters found
   if (cluster_indices.empty()) {
-    ROS_WARN("[DBSCAN] No clusters found!");
+    ROS_INFO_THROTTLE(2.0, "[DBSCAN] No clusters found!");
     return nullptr;
   }
 

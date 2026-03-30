@@ -26,6 +26,8 @@ public:
       const vector<Vector2i>& free_grids, const double& itm_score);
   double getValue(const Vector2d& pos);
   double getValue(const Vector2i& idx);
+  double getLocalPriorScore(const Vector2d& pos, int grid_radius = 2);
+  double getLocalPriorScore(const Vector2i& idx, int grid_radius = 2);
   double getConfidence(const Vector2d& pos);
   double getConfidence(const Vector2i& idx);
 

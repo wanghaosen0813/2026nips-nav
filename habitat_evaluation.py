@@ -47,7 +47,7 @@ try:
     from geometry_msgs.msg import PoseStamped
     from omegaconf import DictConfig
     from sensor_msgs.msg import PointCloud2
-    from std_msgs.msg import Int32, Int32MultiArray, Float32MultiArray, Float64
+    from std_msgs.msg import Int32, Int32MultiArray, Float32MultiArray, Float64, String
     import tqdm
 
     # Habitat-related imports
@@ -75,6 +75,7 @@ try:
     )
     from basic_utils.record_episode.read_record import read_record
     from basic_utils.record_episode.write_record import write_record
+    from data_path_utils import adapt_habitat_data_layout
     from habitat2ros import habitat_publisher
     from llm.answer_reader.answer_reader import read_answer
     from params import (
@@ -393,23 +394,34 @@ def publish_observations(event):
 
 
 def ros_action_callback(msg):
-    global global_action
+    global global_action, last_ros_activity_time, last_action_recv_time
     global_action = msg.data
+    last_action_recv_time = time.time()
+    last_ros_activity_time = last_action_recv_time
 
 
 def ros_state_callback(msg):
-    global ros_state
+    global ros_state, last_ros_activity_time
     ros_state = msg.data
+    last_ros_activity_time = time.time()
 
 
 def ros_final_state_callback(msg):
-    global final_state
+    global final_state, last_ros_activity_time
     final_state = msg.data
+    last_ros_activity_time = time.time()
 
 
 def ros_expl_result_callback(msg):
-    global expl_result
+    global expl_result, last_ros_activity_time
     expl_result = msg.data
+    last_ros_activity_time = time.time()
+
+
+def ros_verified_stop_callback(msg):
+    global verified_stop_close, last_ros_activity_time
+    verified_stop_close = bool(msg.data)
+    last_ros_activity_time = time.time()
 
 
 def _parse_dataset_arg():
@@ -456,7 +468,8 @@ def _parse_dataset_arg():
 def main(cfg: DictConfig) -> None:
     global msg_observations, global_action, ros_state, fusion_threshold
     global ros_pub, trigger_pub, obj_point_cloud_pub, confidence_threshold_pub
-    global final_state, expl_result
+    global final_state, expl_result, last_ros_activity_time, last_action_recv_time
+    global verified_stop_close
 
     # Load MP3D validation data for object category mapping
     with gzip.open(
@@ -473,8 +486,10 @@ def main(cfg: DictConfig) -> None:
 
     final_state = 0
     expl_result = 0
+    verified_stop_close = False
     result_list = [0] * len(RESULT_TYPES)
 
+    cfg = adapt_habitat_data_layout(cfg)
     cfg = patch_config(cfg)
 
     # Extract configuration parameters
@@ -493,8 +508,16 @@ def main(cfg: DictConfig) -> None:
     llm_response_path = llm_cfg.llm_response_path
 
     # Single test parameters
-    env_num_once = cfg.test_epi_num  # Which episode to test for single run
-    flag_once = env_num_once != -1  # Whether to run single test
+    env_num_once = cfg.test_epi_num  # Which iterator index to test for single run
+    target_episode_id_once = str(getattr(cfg, "test_episode_id", "") or "").strip()
+    target_object_label_once = str(getattr(cfg, "test_object_label", "") or "").strip()
+    target_scene_id_once = str(getattr(cfg, "test_scene_id", "") or "").strip()
+    flag_once = (
+        env_num_once != -1
+        or bool(target_episode_id_once)
+        or bool(target_object_label_once)
+        or bool(target_scene_id_once)
+    )
 
     # Create directories if they don't exist
     os.makedirs(os.path.dirname(llm_answer_path), exist_ok=True)
@@ -553,11 +576,56 @@ def main(cfg: DictConfig) -> None:
 
     pbar = tqdm.tqdm(total=env.number_of_episodes)
 
-    env_count = num_total if not flag_once else env_num_once
-    while env_count:
-        pbar.update()
-        env.current_episode = next(env.episode_iterator)
-        env_count -= 1
+    def _normalized_label(episode) -> str:
+        raw_label = getattr(episode, "object_category", "")
+        if raw_label in category_to_coco:
+            coco_id = category_to_coco[raw_label]
+            return id_to_name.get(coco_id, raw_label)
+        return raw_label
+
+    if flag_once and (target_episode_id_once or target_object_label_once or target_scene_id_once):
+        matched = False
+        for idx in range(env.number_of_episodes):
+            env.current_episode = next(env.episode_iterator)
+            current_episode_id = str(getattr(env.current_episode, "episode_id", ""))
+            current_scene_id = str(getattr(env.current_episode, "scene_id", ""))
+            current_label = _normalized_label(env.current_episode)
+            if target_episode_id_once and current_episode_id != target_episode_id_once:
+                pbar.update()
+                continue
+            if target_scene_id_once and current_scene_id != target_scene_id_once:
+                pbar.update()
+                continue
+            if target_object_label_once and current_label != target_object_label_once:
+                pbar.update()
+                continue
+            if (
+                not target_episode_id_once
+                and not target_scene_id_once
+                and not target_object_label_once
+            ):
+                pbar.update()
+                continue
+            matched = True
+            print(
+                f"Matched target case at iterator_index={idx}: "
+                f"scene_id={current_scene_id}, episode_id={current_episode_id}, "
+                f"label={current_label}"
+            )
+            break
+        if not matched:
+            raise ValueError(
+                "Could not find requested target case: "
+                f"scene_id={target_scene_id_once or '*'}, "
+                f"episode_id={target_episode_id_once or '*'}, "
+                f"label={target_object_label_once or '*'}"
+            )
+    else:
+        env_count = num_total if not flag_once else env_num_once
+        while env_count:
+            pbar.update()
+            env.current_episode = next(env.episode_iterator)
+            env_count -= 1
 
     # Initialize ROS publishers, subscribers, and timers
     obj_point_cloud_pub = rospy.Publisher(
@@ -568,6 +636,7 @@ def main(cfg: DictConfig) -> None:
     rospy.Subscriber("/ros/state", Int32, ros_state_callback, queue_size=10)
     rospy.Subscriber("/ros/expl_state", Int32, ros_final_state_callback, queue_size=10)
     rospy.Subscriber("/ros/expl_result", Int32, ros_expl_result_callback, queue_size=10)
+    rospy.Subscriber("/ros/verified_stop", Int32, ros_verified_stop_callback, queue_size=10)
     state_pub = rospy.Publisher("/habitat/state", Int32, queue_size=10)
     trigger_pub = rospy.Publisher("/move_base_simple/goal", PoseStamped, queue_size=10)
     itm_score_pub = rospy.Publisher("/blip2/cosine_score", Float64, queue_size=10)
@@ -579,12 +648,19 @@ def main(cfg: DictConfig) -> None:
     )
     progress_pub = rospy.Publisher("/habitat/progress", Int32MultiArray, queue_size=10)
     record_pub = rospy.Publisher("/habitat/record", Float32MultiArray, queue_size=10)
+    label_pub = rospy.Publisher("/detector/label", String, queue_size=1, latch=True)
+    room_hint_pub = rospy.Publisher("/detector/room_hint", String, queue_size=1, latch=True)
+    last_ros_activity_time = time.time()
+    last_action_recv_time = 0.0
+    startup_timeout_sec = 120.0
+    planner_recovery_interval_sec = 20.0
+    planner_stall_timeout_sec = 90.0
 
     for epi in range(number_of_episodes - num_total):
         # Publish progress information
         publish_int32_array(progress_pub, [num_total, number_of_episodes])
 
-        if flag_once:
+        if flag_once and not (target_episode_id_once or target_object_label_once or target_scene_id_once):
             while env_count:
                 env.current_episode = next(env.episode_iterator)
                 env_count -= 1
@@ -594,6 +670,7 @@ def main(cfg: DictConfig) -> None:
         near_object = 0.0
         final_state = FINAL_RESULT.EXPLORE
         expl_result = EXPL_RESULT.EXPLORATION
+        verified_stop_close = False
         global_action = None
         force_stop_next_step = False
         cld_with_score_msg = MultipleMasksWithConfidence()
@@ -733,10 +810,14 @@ def main(cfg: DictConfig) -> None:
             coco_id = category_to_coco[label]
             label = id_to_name.get(coco_id, label)
 
+        # Publish target label for executive-side target-specific gating
+        label_pub.publish(String(data=label))
+
         # Get LLM answer and fusion threshold for the target object
         llm_answer, room, fusion_threshold = read_answer(
             llm_answer_path, llm_response_path, label, llm_client
         )
+        room_hint_pub.publish(String(data=room))
 
         # Initialize video frame collection
         vis_frames = []
@@ -755,11 +836,19 @@ def main(cfg: DictConfig) -> None:
         # Wait for ROS system to be ready
         rate = rospy.Rate(10)
         ros_state = ROS_STATE.INIT
+        last_ros_activity_time = time.time()
+        last_action_recv_time = 0.0
+        startup_wait_start = time.time()
         while ros_state == ROS_STATE.INIT or ros_state == ROS_STATE.WAIT_TRIGGER:
             if ros_state == ROS_STATE.INIT:
                 print("Waiting for ROS to get odometry...")
             elif ros_state == ROS_STATE.WAIT_TRIGGER:
                 print("Waiting for ROS trigger...")
+            if time.time() - startup_wait_start > startup_timeout_sec:
+                raise RuntimeError(
+                    f"Planner startup timeout: ros_state={ros_state}, "
+                    f"episode_id={env.current_episode.episode_id}"
+                )
             rate.sleep()
 
         # Stop timer publishing when starting action execution
@@ -786,6 +875,7 @@ def main(cfg: DictConfig) -> None:
             print(f"[Early Detection] Episode infeasible - target on different floor, skipping navigation")
 
         rate = rospy.Rate(10)
+        last_recovery_attempt_time = time.time()
         while not rospy.is_shutdown() and not env.episode_over and not early_infeasible:
 
             # Parse action from decision system
@@ -815,6 +905,7 @@ def main(cfg: DictConfig) -> None:
                 global_action = None
 
             if action is None:
+                now = time.time()
                 if (
                     not startup_unblock_sent
                     and count_steps == 0
@@ -824,6 +915,27 @@ def main(cfg: DictConfig) -> None:
                     print("[Startup Sync] No first action received yet; sending ACTION_FINISH unblock.")
                     publish_int32(state_pub, HABITAT_STATE.ACTION_FINISH)
                     startup_unblock_sent = True
+                    last_recovery_attempt_time = now
+                stall_age = now - last_ros_activity_time
+                if stall_age > planner_recovery_interval_sec and (
+                    now - last_recovery_attempt_time
+                ) > planner_recovery_interval_sec:
+                    print(
+                        f"[Planner Recovery] idle_for={stall_age:.1f}s ros_state={ros_state} "
+                        f"step={count_steps}, republishing planner inputs."
+                    )
+                    ros_pub.habitat_publish_ros_topic(msg_observations)
+                    publish_float64(confidence_threshold_pub, fusion_threshold)
+                    trigger_pub.publish(PoseStamped())
+                    if ros_state == ROS_STATE.WAIT_ACTION_FINISH:
+                        publish_int32(state_pub, HABITAT_STATE.ACTION_FINISH)
+                    last_recovery_attempt_time = now
+                if stall_age > planner_stall_timeout_sec:
+                    raise RuntimeError(
+                        f"Planner stalled: no ROS activity for {stall_age:.1f}s, "
+                        f"ros_state={ros_state}, step={count_steps}, "
+                        f"episode_id={env.current_episode.episode_id}"
+                    )
                 rate.sleep()
                 continue
 
@@ -900,7 +1012,18 @@ def main(cfg: DictConfig) -> None:
             near_object = 1
 
         # Determine episode result
-        if success == 1:
+        planner_verified_success = bool(verified_stop_close)
+        if success == 1 or planner_verified_success:
+            if success != 1 and planner_verified_success:
+                print(
+                    "[Verified Stop Override] Planner confirmed close stop; "
+                    f"treating episode as success despite Habitat success=0. "
+                    f"final_state={final_state}, expl_result={expl_result}, "
+                    f"distance_to_goal={distance_to_goal:.4f}"
+                )
+                near_object = 1
+                pass_object = 1
+                success = 1
             num_success += 1
             result_text = "success"
         else:

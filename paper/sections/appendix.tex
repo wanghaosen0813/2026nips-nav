@@ -1,57 +1,153 @@
 \appendix
 
+\section{Implementation Hyperparameters}
+\label{app:hyperparams}
+
+Table~\ref{tab:hyperparams} lists the key defaults in the current code release. The released implementation does \emph{not} treat all thresholds as globally fixed constants: several are exposed as ROS parameters and some are further adapted online to map resolution and scene scale.
+
+\begin{table}[h]
+\centering
+\caption{Key implementation defaults in the released FSE code.}
+\label{tab:hyperparams}
+\small
+\begin{tabular}{llc}
+\toprule
+Parameter & Description & Default / Range \\
+\midrule
+$\alpha$ & Target confidence increment & 0.20 \\
+$\beta$ & Verify-failure negative evidence increment & 0.20 \\
+$\delta$ & Verify-failure confidence decay factor & 0.80 \\
+$r_v$ & Verify radius & adaptive in $[0.5, 1.2]$ m \\
+$T_s$ & Suspect timeout & adaptive in $[4, 10]$ s \\
+$N_{\text{legacy}}$ & Legacy-first search budget & 1200 steps \\
+$N_{\text{search}}$ & Forced search-to-suspect budget & 1200 steps \\
+$N_{\text{late-search}}$ & Late historical-candidate fallback & 1500 steps \\
+$N_{\text{approach}}$ & Forced verify budget in approach & 34 steps \\
+$\Delta r_{\text{approach}}$ & Extra radius for forced verify & 0.15 m \\
+$N_{\text{stall}}^{\text{search}}$ & Search stall reselect / legacy fallback & 6 / 10 steps \\
+$N_{\text{stall}}^{\text{approach}}$ & Approach stall trigger & 7 steps \\
+$N_{\text{clear}}^{\text{approach}}$ & Approach recovery clear count & 5 steps \\
+$N_{\text{verify}}$ & Verify sweep length & 10 actions \\
+$\tau_{\text{conf}}$ & Verify confidence threshold & 0.38 \\
+$M_{\text{obs}}$ & Verify observation count & 3 \\
+$\tau_{\text{itm}}$ & ITM gate floor & 0.18 \\
+$T_{\text{late}}$ & Late-stop minimum step & 520 steps \\
+$\Delta r_{\text{late}}$ & Late-stop radius slack & 0.10 m \\
+$\tau_{\text{late}}$ & Late-stop confidence threshold & 0.45 \\
+$M_{\text{late}}$ & Late-stop observation count & 3 \\
+$\Delta_{\text{itm}}$ & Late-stop ITM margin & 0.0 \\
+$r_m$ & Candidate merge radius & adaptive in $[0.4, 1.0]$ m \\
+$N_{\text{cloud}}$ & Max per-object cloud points & 12000 \\
+$N_{\text{merge}}$ & Max merged cloud points & 20000 \\
+$N_{\text{cell}}$ & Max 2D cells per object cluster & 6000 \\
+$N_{\text{good}}$ & Max high-confidence cells per object & 1500 \\
+$N_{\text{depth}}$ & Max over-depth points & 8000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 \section{Algorithm Pseudocode}
 \label{app:algorithm}
 
 \begin{algorithm}[h]
-\caption{FSE: per-step decision procedure}
+\caption{FSE: implementation-aligned per-step decision procedure.}
 \label{alg:fse}
-\KwIn{observation $o_t$, pose $\mathbf{x}_t$, current state $q$,
-      memory $(\mathcal{C}, \mathcal{V}, \mathcal{F}_{\text{fail}},
-      \psi, \phi)$}
+\KwIn{observation $o_t$, pose $\mathbf{x}_t$, current state $q$, candidate memory $\mathcal{C}$, visit map $\mathcal{V}$, failed-subgoal map $\mathcal{F}_{\text{fail}}$}
 \KwOut{action $a_t$, updated state $q'$, updated memory}
-$\mathcal{D}_t \leftarrow \text{Perceive}(o_t)$\;
-\ForEach{$d \in \mathcal{D}_t$}{
-  Update object memory: positive update (Eq.~\ref{eq:pos_update})
-  or create new candidate\;
+$\mathcal{D}_t \leftarrow \text{PerceiveAndMap}(o_t)$
+\;
+Update candidate memory by merge-radius association, confidence accumulation, and timestamp refresh
+\;
+Update visited-cell and stall statistics from $\mathbf{x}_t$
+\;
+\If{planner waits in \textsc{Wait-Action-Finish} before the first action}{
+  publish one unblock message and continue
+  \;
 }
-\ForEach{$c_i \in \mathcal{C}$ in frustum with no detection}{
-  Apply negative update (Eq.~\ref{eq:neg_update}) if
-  $\|p_t - p_i\| < r_n$\;
-}
-Update $\mathcal{V}$, $\psi$, $\phi$ from $\mathbf{x}_t$\;
 \Switch{$q$}{
   \Case{\textsc{Search}}{
-    Enforce anti-spin if $\psi > B_\psi \wedge \phi < d_{\min}$\;
-    $\mathbf{s}_t \leftarrow$ best frontier via Eq.~\ref{eq:frontier}\;
-    \lIf{$\exists\, d$ with $\mathrm{conf}(d) \ge \tau_d$}{
-      $q' \leftarrow \textsc{Suspect}$}
+    \If{legacy-first mode is active}{
+      \If{search budget exceeded and target candidates exist}{leave legacy-first mode\;}
+      \Return{legacy planner action\;}
+    }
+    choose the freshest viable candidate by implementation score (Eq.~\ref{eq:priority_impl})
+    \;
+    \If{candidate score exceeds adaptive threshold or forced-escalation budget is reached}{
+      $q' \leftarrow \textsc{Suspect}$
+      \;
+    }
+    \ElseIf{late-search budget is reached and any historical candidate exists}{
+      $q' \leftarrow \textsc{Suspect}$ using the best historical candidate
+      \;
+    }
+    \Else{
+      maintain translational search under spin/stall guards and query frontier/TSP planner
+      \;
+      \Return{planner action toward frontier subgoal\;}
+    }
   }
   \Case{\textsc{Suspect}}{
-    $\mathbf{s}_t \leftarrow$ viewpoint near top candidate\;
-    \lIf{$\hat{c}_{c^*} \ge \tau_c$}{$q' \leftarrow \textsc{Approach}$}
-    \lElseIf{timeout $T_s$}{decay $\hat{c}_{c^*}$;
-      $q' \leftarrow \textsc{Search}$}
+    \If{candidate is re-observed or weak evidence persists for several suspect steps}{
+      promote candidate and set $q' \leftarrow \textsc{Approach}$
+      \;
+    }
+    \ElseIf{suspect timeout expires or candidate becomes invalid}{
+      decay candidate confidence and set $q' \leftarrow \textsc{Search}$
+      \;
+    }
+    \Else{
+      plan a short path to a nearby viewpoint of the suspect candidate
+      \;
+      \Return{planner action\;}
+    }
   }
   \Case{\textsc{Approach}}{
-    $\mathbf{s}_t \leftarrow$ reachable point near $p_{c^*}$\;
-    \lIf{$\|p_t - p_{c^*}\| < r_v$}{$q' \leftarrow \textsc{Verify}$}
-    \lElseIf{unreachable after recovery}{$f_{c^*}\!\leftarrow\!1$;
-      $q' \leftarrow \textsc{Failover}$}
+    compute a reachable subgoal at the candidate position or on a nearby viewpoint ring
+    \;
+    \If{robot is within verify radius or forced-verify budget is reached}{
+      $q' \leftarrow \textsc{Verify}$
+      \;
+    }
+    \ElseIf{candidate becomes unreachable or repeatedly stalls}{
+      mark candidate failed, add failed-subgoal penalty, and set $q' \leftarrow \textsc{Failover}$
+      \;
+    }
+    \Else{
+      \Return{planner action toward candidate-conditioned subgoal\;}
+    }
   }
   \Case{\textsc{Verify}}{
-    $\mathbf{s}_t \leftarrow$ in-place sweep\;
-    \lIf{$\mathrm{ITM} \ge \tau_v$}{$a_t \leftarrow \textsc{Stop}$;
-      $q' \leftarrow \textsc{Success}$}
-    \lElse{neg.\ update; $v_{c^*}\!\leftarrow\!1$;
-      $q' \leftarrow \textsc{Failover}$}
+    execute fixed sweep of turn/look actions and record whether the candidate is re-observed
+    \;
+    \If{distance, confidence, observation count, and ITM all satisfy the conservative verify gate}{
+      record successful verification, return to legacy planner for final short approach, and set $q' \leftarrow \textsc{Failover}$
+      \;
+    }
+    \ElseIf{late-stop gate is satisfied}{
+      emit \textsc{Stop} and set $q' \leftarrow \textsc{Success}$
+      \;
+    }
+    \Else{
+      add negative evidence, decay confidence, mark candidate visited, and set $q' \leftarrow \textsc{Failover}$
+      \;
+    }
   }
   \Case{\textsc{Failover}}{
-    $c^* \leftarrow \arg\max_{c_j: f_j=0, v_j=0} \pi_j$\;
-    \lIf{$c^*$ exists}{$q' \leftarrow \textsc{Approach}$}
-    \lElse{$q' \leftarrow \textsc{Search}$}
+    \If{too many semantic failovers occurred}{
+      return to legacy \textsc{Search}
+      \;
+    }
+    \ElseIf{an unfailed and unvisited candidate remains}{
+      select the best one and set $q' \leftarrow \textsc{Approach}$
+      \;
+    }
+    \Else{
+      set $q' \leftarrow \textsc{Search}$
+      \;
+    }
   }
 }
-$a_t \leftarrow \text{Planner}(\mathbf{s}_t)$\;
+Dispatch the selected subgoal or planner output as action $a_t$
+\;
 \Return{$a_t$, $q'$, updated memory}
 \end{algorithm}

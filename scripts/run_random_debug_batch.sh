@@ -11,7 +11,19 @@ EPISODES=("$@")
 
 ROOT_DIR="/dev_vepfs/fly/zy/ApexNav"
 PYTHON_BIN="/dev_vepfs/fly/zy/conda_envs/apexnav-ori-clean/bin/python"
+ROS_ENV_PREFIX="${ROS_ENV_PREFIX:-/dev_vepfs/fly/zy/conda_envs/ros-noetic311}"
+CATKIN_DEVEL_DIR="${CATKIN_DEVEL_DIR:-devel_ros311}"
+ROS_PY_SHIM="${ROS_PY_SHIM:-$ROOT_DIR/ros_py39_shim}"
+ROS_SETUP_BASH="${ROS_SETUP_BASH:-/opt/ros/noetic/setup.bash}"
+if [ ! -f "$ROS_SETUP_BASH" ] && [ -f "/dev_vepfs/fly/zy/conda_envs/ros-noetic311/setup.bash" ]; then
+  ROS_SETUP_BASH="/dev_vepfs/fly/zy/conda_envs/ros-noetic311/setup.bash"
+fi
 LOG_DIR="${OUTPUT_ROOT}/logs"
+CASE_TIMEOUT_SEC="${CASE_TIMEOUT_SEC:-600}"
+GROUNDING_DINO_PORT="${GROUNDING_DINO_PORT:-${GDINO_PORT:-12181}}"
+BLIP2_ITM_PORT="${BLIP2_ITM_PORT:-${BLIP2_PORT:-12182}}"
+MOBILE_SAM_PORT="${MOBILE_SAM_PORT:-${SAM_PORT:-12183}}"
+YOLO_DETECTOR_PORT="${YOLO_DETECTOR_PORT:-${YOLO_PORT:-12184}}"
 mkdir -p "$LOG_DIR"
 mkdir -p "$(dirname "$SUMMARY_CSV")"
 
@@ -36,7 +48,7 @@ start_stack() {
     PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     ROS_MASTER_URI="$ROS_MASTER_URI" \
     NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
-    bash -lc "source /opt/ros/noetic/setup.bash && roscore -p ${MASTER_PORT}" \
+    bash -lc "source \"$ROS_SETUP_BASH\" && roscore -p ${MASTER_PORT}" \
     >"$LOG_DIR/roscore.log" 2>&1
 
   for _ in {1..30}; do
@@ -44,7 +56,7 @@ start_stack() {
       PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
       ROS_MASTER_URI="$ROS_MASTER_URI" \
       NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
-      bash -lc 'source /opt/ros/noetic/setup.bash >/dev/null 2>&1 && rosparam list >/dev/null 2>&1'; then
+      bash -lc "source \"$ROS_SETUP_BASH\" >/dev/null 2>&1 && rosparam list >/dev/null 2>&1"; then
       break
     fi
     sleep 1
@@ -54,15 +66,15 @@ start_stack() {
     PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     ROS_MASTER_URI="$ROS_MASTER_URI" \
     NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
-    bash -lc "cd $ROOT_DIR && source /opt/ros/noetic/setup.bash && source devel/setup.bash && roslaunch --wait exploration_manager exploration.launch" \
+    bash -lc "cd $ROOT_DIR && source \"$ROS_SETUP_BASH\" && source $CATKIN_DEVEL_DIR/setup.bash && roslaunch --wait exploration_manager exploration.launch" \
     >"$LOG_DIR/planner.log" 2>&1
 
   for _ in {1..60}; do
     if env -u LD_LIBRARY_PATH -u PYTHONPATH \
-      PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-      ROS_MASTER_URI="$ROS_MASTER_URI" \
-      NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
-      bash -lc 'source /opt/ros/noetic/setup.bash >/dev/null 2>&1 && rosnode list 2>/dev/null | grep -q /exploration_node'; then
+    PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    ROS_MASTER_URI="$ROS_MASTER_URI" \
+    NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
+    bash -lc "source \"$ROS_SETUP_BASH\" >/dev/null 2>&1 && rosnode list 2>/dev/null | grep -q /exploration_node"; then
       return 0
     fi
     sleep 1
@@ -77,7 +89,7 @@ ensure_stack() {
     PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     ROS_MASTER_URI="$ROS_MASTER_URI" \
     NO_PROXY="$NO_PROXY" no_proxy="$no_proxy" \
-    bash -lc 'source /opt/ros/noetic/setup.bash >/dev/null 2>&1 && rosnode list 2>/dev/null | grep -q /exploration_node'; then
+    bash -lc "source \"$ROS_SETUP_BASH\" >/dev/null 2>&1 && rosnode list 2>/dev/null | grep -q /exploration_node"; then
     return 0
   fi
   echo "[STACK] restarting ${DATASET} stack on ${ROS_MASTER_URI}" >&2
@@ -96,12 +108,17 @@ run_case() {
   set +e
   env \
     PATH="/dev_vepfs/fly/zy/conda_envs/apexnav-ori-clean/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    LD_LIBRARY_PATH="/dev_vepfs/fly/zy/conda_envs/apexnav-ori-clean/lib:/usr/local/nccl-rdma-sharp-plugins/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64" \
+    LD_LIBRARY_PATH="/dev_vepfs/fly/zy/conda_envs/apexnav-ori-clean/lib:$ROS_ENV_PREFIX/lib:$ROOT_DIR/$CATKIN_DEVEL_DIR/lib:/usr/local/nccl-rdma-sharp-plugins/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu" \
     CUDA_VISIBLE_DEVICES="$CUDA_DEVICE" \
     NO_PROXY="$NO_PROXY" \
     no_proxy="$no_proxy" \
     ROS_MASTER_URI="$ROS_MASTER_URI" \
-    bash -lc "cd $ROOT_DIR && source /opt/ros/noetic/setup.bash && source devel/setup.bash && timeout 240s $PYTHON_BIN -u $ROOT_DIR/habitat_evaluation.py --dataset $DATASET test_epi_num=$test_idx ++video_output_path=$case_dir need_video=false" >"$case_log" 2>&1
+    GROUNDING_DINO_PORT="$GROUNDING_DINO_PORT" \
+    BLIP2_ITM_PORT="$BLIP2_ITM_PORT" \
+    MOBILE_SAM_PORT="$MOBILE_SAM_PORT" \
+    YOLO_DETECTOR_PORT="$YOLO_DETECTOR_PORT" \
+    PYTHONPATH="$ROOT_DIR:$ROOT_DIR/MobileSAM:$ROOT_DIR/GroundingDINO:$ROOT_DIR/$CATKIN_DEVEL_DIR/lib/python3.11/site-packages:$ROS_PY_SHIM" \
+    bash -lc "cd $ROOT_DIR && timeout ${CASE_TIMEOUT_SEC}s $PYTHON_BIN -u $ROOT_DIR/habitat_evaluation.py --dataset $DATASET test_epi_num=$test_idx ++video_output_path=$case_dir need_video=false" >"$case_log" 2>&1
   local rc=$?
   set -e
 

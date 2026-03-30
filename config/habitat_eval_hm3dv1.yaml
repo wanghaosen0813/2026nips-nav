@@ -41,13 +41,13 @@ habitat:
 
 detector:
   yolo:
-    confidence_threshold_yolo: 0.3
+    confidence_threshold_yolo: 0.15
     iou_threshold_yolo: 0.5
     agnostic_nms: True
 
   groundingDINO:
-    confidence_threshold_dino: 0.40
-    text_threshold: 0.25
+    confidence_threshold_dino: 0.20
+    text_threshold: 0.20
 
 llm:
   llm_answer_path: llm/answers/llm_answer_hm3d.txt
@@ -58,6 +58,6 @@ llm:
 
 record_file_name: "record.txt"
 continue_file_name: "continue.txt"
-need_video: false
+need_video: true
 video_output_path: "videos/test_hm3dv1_{split}"
 test_epi_num: -1

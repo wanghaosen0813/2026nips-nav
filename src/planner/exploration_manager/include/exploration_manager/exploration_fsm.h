@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <array>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include <nav_msgs/Odometry.h>
 #include <std_msgs/Float64.h>
 #include <std_msgs/Int32.h>
+#include <std_msgs/String.h>
 #include <visualization_msgs/Marker.h>
 
 using Eigen::Vector2d;
@@ -94,7 +96,7 @@ struct FSMData;
 enum ROS_STATE { INIT, WAIT_TRIGGER, PLAN_ACTION, WAIT_ACTION_FINISH, PUB_ACTION, FINISH };
 enum ACTION { STOP, MOVE_FORWARD, TURN_LEFT, TURN_RIGHT, TURN_DOWN, TURN_UP };
 enum HABITAT_STATE { READY, ACTION_EXEC, ACTION_FINISH, EPISODE_FINISH };
-enum class ExecutiveState { SEARCH, SUSPECT, APPROACH, VERIFY, FAILOVER, SUCCESS };
+enum class ExecutiveState { SEARCH, SUSPECT, APPROACH, VERIFY, FINAL_APPROACH, FAILOVER, SUCCESS };
 enum class SubgoalType { NONE, FRONTIER, CANDIDATE };
 
 struct ObjectCandidate {
@@ -108,6 +110,17 @@ struct ObjectCandidate {
   double negative_evidence = 0.0;
   int target_observation_count = 0;
   int non_target_observation_count = 0;
+  int failure_count = 0;
+  double cooldown_until = 0.0;
+  double consistency_score = 0.0;
+  double spatial_spread = 0.0;
+  int recent_confirmation_count = 0;
+  int ranking_persistence = 0;
+  int consecutive_failures = 0;
+  double itm_score_ema = 0.0;
+  double last_position_shift = 0.0;
+  double best_verify_distance = std::numeric_limits<double>::infinity();
+  double best_final_distance = std::numeric_limits<double>::infinity();
 };
 
 struct SubgoalDecision {
@@ -136,29 +149,33 @@ struct AdaptiveParams {
   double candidate_freshness = 2.0;
 
   // Executive transition pacing (step-based)
-  int search_force_suspect_step = 1200;
-  int search_late_candidate_step = 1500;
-  int approach_force_verify_step = 34;
-  double approach_verify_extra_radius = 0.15;
+  int search_force_suspect_step = 60;
+  int search_late_candidate_step = 120;
+  int approach_force_verify_step = 18;
+  double approach_verify_extra_radius = 0.32;
+  double confirmed_stop_radius = 0.28;
+  double confirmed_near_stop_radius = 0.45;
+  int confirmed_near_stop_steps = 10;
 
   // Stall thresholds
-  int search_stall_reselect_count = 6;
-  int search_stall_legacy_count = 10;
-  int approach_stall_trigger_count = 7;
-  int approach_recovery_clear_count = 5;
+  int search_stall_reselect_count = 4;
+  int search_stall_legacy_count = 12;
+  int approach_stall_trigger_count = 14;
+  int approach_recovery_clear_count = 8;
 
   // VERIFY thresholds
-  int verify_turn_limit = 10;
+  int verify_turn_limit = 14;
   double verify_detect_delay = 0.5;
-  double verify_confirm_confidence = 0.38;
-  int verify_confirm_obs = 3;
-  double verify_itm_gate_floor = 0.18;
+  double verify_confirm_confidence = 0.30;
+  int verify_confirm_obs = 2;
+  double verify_itm_gate_floor = 0.12;
+  int verify_failure_hard_threshold = 3;
 
   // Late stop thresholds
-  int late_stop_min_step = 520;
-  double late_stop_extra_radius = 0.10;
-  double late_stop_confidence = 0.45;
-  int late_stop_obs = 3;
+  int late_stop_min_step = 220;
+  double late_stop_extra_radius = 0.20;
+  double late_stop_confidence = 0.42;
+  int late_stop_obs = 2;
   double late_stop_itm_margin = 0.0;
 
   // Diagnostics
@@ -173,11 +190,29 @@ struct AdaptiveParams {
   // Confidence and thresholds
   double confidence_threshold = 0.15;
   double confidence_boost = 0.08;
+  double candidate_consistency_min = 0.42;
+  double candidate_reselect_cooldown_sec = 20.0;
+  double candidate_failure_penalty = 0.35;
+  int suspect_persistence_ticks = 1;
 
   // Adaptive runtime parameters
   int anti_spin_threshold = 6;
-  int legacy_to_executive_steps = 1200;
+  int legacy_to_executive_steps = 80;
   double semantic_weight = 50.0;
+
+  // Search / shortlist parameters
+  int frontier_shortlist_k = 12;
+  int stop_point_shortlist_k = 6;
+  double room_prior_frontier_bonus = 22.0;
+  int frontier_scan_budget_per_cluster = 3;
+  double final_stop_point_min_radius = 0.10;
+  double final_stop_point_max_radius = 0.35;
+  double approach_progress_epsilon = 0.25;
+  double final_progress_epsilon = 0.12;
+  int approach_progress_window = 8;
+  int final_progress_window = 8;
+  int final_close_hold_ticks = 3;
+  bool benchmark_mode = false;
 
   // Scene features
   double map_diagonal = 20.0;
@@ -186,8 +221,8 @@ struct AdaptiveParams {
 };
 
 struct EpisodeStateDiagnostics {
-  std::array<int, 6> state_steps = {0, 0, 0, 0, 0, 0};
-  std::array<int, 6> state_entries = {0, 0, 0, 0, 0, 0};
+  std::array<int, 7> state_steps = {0, 0, 0, 0, 0, 0, 0};
+  std::array<int, 7> state_entries = {0, 0, 0, 0, 0, 0, 0};
   void reset() {
     state_steps.fill(0);
     state_entries.fill(0);
@@ -241,8 +276,8 @@ private:
   ros::NodeHandle node_;
   ros::Timer exec_timer_, vis_timer_, frontier_timer_;
   ros::Subscriber trigger_sub_, odom_sub_, habitat_state_sub_, confidence_threshold_sub_;
-  ros::Subscriber itm_score_sub_;
-  ros::Publisher action_pub_, ros_state_pub_, expl_state_pub_, expl_result_pub_;
+  ros::Subscriber itm_score_sub_, label_sub_, room_hint_sub_;
+  ros::Publisher action_pub_, ros_state_pub_, expl_state_pub_, expl_result_pub_, verified_stop_pub_;
   ros::Publisher robot_marker_pub_;
 
   /* Navigation Executive Layer */
@@ -253,11 +288,23 @@ private:
   int active_candidate_id_;
   int verify_turn_count_;
   bool verify_detection_confirmed_;
+  int final_approach_close_count_;
+  bool final_stop_point_locked_;
+  double final_locked_stop_score_;
+  double final_locked_stop_clearance_;
+  double verify_window_start_time_;
+  int verify_target_hits_;
+  double verify_itm_sum_;
+  int verify_itm_count_;
+  double verify_max_confidence_;
+  double verify_best_distance_;
+  int verify_start_target_obs_;
   SubgoalDecision current_subgoal_;
   vector<ObjectCandidate> object_memory_;
 
   std::unordered_map<int, double> recently_visited_cells_;
   std::unordered_map<int, double> failed_subgoals_;
+  std::unordered_map<int, int> frontier_scan_budget_;
   double spin_accumulator_;
   double translation_accumulator_;
   int subgoal_stall_count_;
@@ -272,12 +319,19 @@ private:
   double current_subgoal_start_time_;
   Vector2d current_subgoal_start_pose_;
   bool called_frontier_planner_;
+  double candidate_progress_best_distance_;
+  int candidate_progress_nonimprove_count_;
+  bool search_scan_active_;
+  int search_scan_step_;
+  int search_scan_frontier_adr_;
+  int failover_bad_stop_count_;
 
   /* Adaptive Parameters */
   AdaptiveParams adaptive_params_;
   EpisodeHistory episode_history_;
   std::unordered_map<std::string, DetectionStats> detection_stats_;
   std::string current_target_label_;
+  std::string current_target_room_;
   double latest_itm_score_ = 0.0;
   double itm_confirm_threshold_ = 0.18;
   EpisodeStateDiagnostics state_diag_;
@@ -307,10 +361,15 @@ private:
   void transitionExecutiveState(ExecutiveState new_state, const string& reason);
   void updateExplorationMemory(double now, const Vector2d& current_pos, double current_yaw);
   void updateObjectMemory(double now);
+  void updateCandidateConsistency(ObjectCandidate& candidate, bool is_target_detection);
+  void markCandidateFailure(ObjectCandidate& candidate, double now, bool hard_fail = false);
   bool findFrontierSubgoal(
       const Vector2d& current_pos, double now, SubgoalDecision& decision, double min_distance = 0.0);
   bool findApproachSubgoal(
       int candidate_id, const Vector2d& current_pos, SubgoalDecision& decision) const;
+  bool findFinalStopPointSubgoal(
+      double now, const Vector2d& current_pos, double current_yaw, ObjectCandidate& candidate,
+      SubgoalDecision& decision);
   bool findTranslationSubgoal(
       const Vector2d& current_pos, double current_yaw, SubgoalDecision& decision) const;
   int selectBestCandidate(double now, bool allow_visited) const;
@@ -319,11 +378,20 @@ private:
   double computeRevisitPenalty(const Vector2d& pos, double now) const;
   double computeFailurePenalty(const Vector2d& pos) const;
   void addFailedSubgoalPenalty(const Vector2d& pos);
+  double computeCandidatePriority(const ObjectCandidate& candidate, double now) const;
+  bool isCandidateViable(const ObjectCandidate& candidate, double now, bool require_recent) const;
+  bool shouldUseRoomPrior() const;
+  double computeFrontierRoomBonus(const Vector2d& frontier_pos) const;
   bool hasRecentDetection(int candidate_id, double now) const;
+  bool getCandidateTargetPoint(
+      int candidate_id, const Vector2d& reference_pos, Vector2d& target_point) const;
   bool commitmentSatisfied(double now, const Vector2d& current_pos) const;
   void startCommitment(double now, const Vector2d& current_pos, const SubgoalDecision& subgoal);
   int planActionFromSubgoal(
       const SubgoalDecision& subgoal, const Vector2d& current_pos, double current_yaw);
+  int planCloseDockingAction(
+      const Vector2d& current_pos, double current_yaw, const Vector2d& target_point,
+      double dist_to_target);
   int callLegacyPlannerStep(
       double now, const Vector2d& current_pos, double current_yaw, int& final_res);
   int runApproachRecovery();
@@ -334,6 +402,8 @@ private:
   int executeApproachState(
       double now, const Vector2d& current_pos, double current_yaw, int& final_res);
   int executeVerifyState(double now, const Vector2d& current_pos, double current_yaw, int& final_res);
+  int executeFinalApproachState(
+      double now, const Vector2d& current_pos, double current_yaw, int& final_res);
   int executeFailoverState(
       double now, const Vector2d& current_pos, double current_yaw, int& final_res);
   void transitState(ROS_STATE new_state, string pos_call);
@@ -350,6 +420,8 @@ private:
   void habitatStateCallback(const std_msgs::Int32ConstPtr& msg);
   void confidenceThresholdCallback(const std_msgs::Float64ConstPtr& msg);
   void itmScoreCallback(const std_msgs::Float64ConstPtr& msg);
+  void labelCallback(const std_msgs::StringConstPtr& msg);
+  void roomHintCallback(const std_msgs::StringConstPtr& msg);
 
 public:
   ExplorationFSM() = default;

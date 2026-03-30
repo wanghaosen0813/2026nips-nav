@@ -1,5 +1,8 @@
 \section{Conclusion}
-We present a finite-state executive that stabilizes object navigation by
-transforming semantic evidence into committed actions. The approach improves
-success and SPL without modifying perception or low-level planning, and opens
-a path toward more reliable long-horizon navigation.
+\label{sec:conclusion}
+
+We presented FSE, a training-free decision layer addressing the action consistency gap in zero-shot ObjectNav. In the released implementation, the most stable empirical effect is not simply a higher raw success rate but a qualitative shift in failure modes: conservative verification and legacy-first search sharply reduce false-positive stops, while startup synchronization and bounded point-cloud fusion make long-horizon runs reproducible enough to complete at scale. Across HM3Dv1, HM3Dv2, and MP3D, this combination improves robustness without modifying perception or low-level planning, yielding final SR/SPL of \textsc{todo}/\textsc{todo}, 84.2/54.24, and \textsc{todo}/\textsc{todo}, respectively.
+
+\paragraph{Limitations.} FSE relies on hand-tuned thresholds that may require adjustment for different environments. The design assumes discrete actions and cannot compensate for fundamental perception failures.
+
+\paragraph{Future Work.} Directions include learning FSM parameters from data, extending to multi-object settings, integrating VLM uncertainty estimates, and validating sim-to-real transfer.

@@ -66,4 +66,31 @@ double ValueMap::getFovConfidence(
   return value * value;  // Square for stronger center weighting
 }
 
+double ValueMap::getLocalPriorScore(const Vector2d& pos, int grid_radius)
+{
+  Vector2i idx;
+  sdf_map_->posToIndex(pos, idx);
+  return getLocalPriorScore(idx, grid_radius);
+}
+
+double ValueMap::getLocalPriorScore(const Vector2i& idx, int grid_radius)
+{
+  if (!sdf_map_->isInMap(idx))
+    return 0.0;
+
+  double best_score = 0.0;
+  for (int dx = -grid_radius; dx <= grid_radius; ++dx) {
+    for (int dy = -grid_radius; dy <= grid_radius; ++dy) {
+      const Vector2i nbr = idx + Vector2i(dx, dy);
+      if (!sdf_map_->isInMap(nbr))
+        continue;
+      const int adr = sdf_map_->toAddress(nbr);
+      const double semantic = value_buffer_[adr];
+      const double confidence = confidence_buffer_[adr];
+      best_score = std::max(best_score, std::max(0.0, semantic) * std::max(0.05, confidence));
+    }
+  }
+  return best_score;
+}
+
 }  // namespace apexnav_planner

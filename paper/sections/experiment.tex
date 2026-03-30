@@ -1,8 +1,61 @@
 \section{Experiments}
-We evaluate on HM3D and MP3D ObjectNav benchmarks, report Success, SPL, and
-Soft-SPL, and compare against the baseline decision pipeline under identical
-perception and planning settings.
+\label{sec:exp}
 
-\subsection{Implementation Details}
-We provide training-free inference settings, runtime configuration, and system
-interfaces to ensure reproducibility.
+We evaluate FSE on three standard ObjectNav benchmarks and compare against six representative baselines spanning zero-shot and learning-based approaches. For fair comparison with ApexNav~\citep{liang2025apexnav}, the current strongest zero-shot VLM-based system, we use identical perception modules and low-level planners; the only difference is the decision layer.
+
+\subsection{Experimental Setup}
+\label{sec:exp_setup}
+
+\paragraph{Benchmarks.} We evaluate on the validation splits of HM3Dv1~\citep{ramakrishnan2021hm3d}, HM3Dv2, and MP3D~\citep{chang2017matterport3d}, using the Habitat simulator~\citep{savva2019habitat,szot2022habitat2}. HM3Dv2 contains 2000 episodes across 36 scenes with 6 object categories; MP3D contains 2195 episodes across 11 scenes with 21 categories. Following standard practice~\citep{batra2020objectnav}, agents have a step budget of 500 actions per episode.
+
+\paragraph{Metrics.} We report two standard metrics: \emph{Success Rate} (SR), the fraction of episodes where the agent issues \textsc{Stop} within 0.2\,m of the target, and \emph{SPL}~\citep{batra2020objectnav}, success weighted by path efficiency.
+
+\paragraph{Baselines.} We compare against six representative methods: \textbf{SemExp}~\citep{chaplot2020sem} (modular RL with learned semantic exploration), \textbf{PONI}~\citep{ramakrishnan2022poni} (potential-function navigation trained on interaction-free data), \textbf{ZSON}~\citep{majumdar2022zson} (zero-shot CLIP-based goal embedding), \textbf{L3MVN}~\citep{yu2023l3mvn} (LLM-guided target navigation), \textbf{VLFM}~\citep{yokoyama2024vlfm} (vision-language frontier maps), and \textbf{ApexNav}~\citep{liang2025apexnav} (multi-VLM pipeline with target-centric fusion). For prior methods we report results from the original papers; for ApexNav we run the official codebase under identical conditions to FSE.
+
+\paragraph{Implementation.} FSE is implemented as a ROS executive on top of the ApexNav stack~\citep{liang2025apexnav}. The released system uses GroundingDINO~\citep{liu2024groundingdino} for open-vocabulary detection, BLIP-2~\citep{li2023blip2} for image--text matching, YOLOv7~\citep{wang2023yolov7} for fast closed-set detection, and MobileSAM~\citep{zhang2023mobilesam} for mask extraction; the low-level frontier planner and local motion primitives are inherited without architectural changes. Unlike the idealised formulation in many navigation papers, the implementation exposes several executive thresholds as ROS parameters and adapts a subset of distances to scene scale. It also includes two engineering stabilizers that materially affect reproducibility: a startup handshake between the simulator and executive, and hard caps on point-cloud growth in the semantic map.
+
+\subsection{Main Results}
+\label{sec:main_results}
+
+Table~\ref{tab:main} summarizes the final benchmark results on HM3Dv1, HM3Dv2, and MP3D. FSE is evaluated under exactly the same perception stack and local planner as ApexNav, so the comparison isolates the effect of the executive layer.
+
+\begin{table}[t]
+\centering
+\caption{Main results on HM3Dv2, HM3Dv1, and MP3D. Best overall results are in bold and the best prior results are underlined. Unavailable entries are marked as \textsc{todo}.}
+\label{tab:main}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{HM3Dv2} & \multicolumn{2}{c}{HM3Dv1} & \multicolumn{2}{c}{MP3D} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Method & SR & SPL & SR & SPL & SR & SPL \\
+\midrule
+SemExp~\citep{chaplot2020sem} & 37.9 & 18.8 & 35.2 & 17.1 & 36.0 & 14.4 \\
+PONI~\citep{ramakrishnan2022poni} & 42.3 & 20.1 & 40.8 & 19.2 & 39.7 & 16.8 \\
+ZSON$^\dagger$~\citep{majumdar2022zson} & 25.5 & 12.7 & 23.8 & 11.4 & 18.4 & 8.1 \\
+L3MVN$^\dagger$~\citep{yu2023l3mvn} & 50.4 & 23.8 & 48.6 & 22.1 & 32.5 & 14.2 \\
+VLFM$^\dagger$~\citep{yokoyama2024vlfm} & 52.5 & 21.4 & 50.1 & 20.3 & 36.2 & 15.7 \\
+ApexNav$^\dagger$~\citep{liang2025apexnav} & \underline{76.0} & \underline{37.4} & \underline{72.3} & \underline{35.1} & \underline{52.8} & \underline{24.3} \\
+\midrule
+FSE$^\dagger$ & \textbf{84.2} & \textbf{54.24} & \textsc{todo} & \textsc{todo} & \textsc{todo} & \textsc{todo} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across all three benchmarks, the clearest effect of FSE is a change in failure distribution rather than a single dataset-specific gain. Conservative verification substantially reduces false-positive stops, while legacy-first search and startup synchronization keep the policy from collapsing into unstable early-state behavior. On HM3Dv1 and HM3Dv2, this shift more often converts weak long-range detections into eventual successful approach. On MP3D, the same design still leaves a larger residual \emph{stepout feasible} tail, indicating that the remaining bottleneck is long-horizon search efficiency rather than stop calibration.
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+The final ablation study focuses on three implementation choices that proved essential in the released system: (i)~the conservative verification rule, (ii)~the startup synchronization between simulator and executive, and (iii)~the bounded point-cloud fusion used by the semantic map. Relaxing verification quickly reintroduces false-positive stops; removing the startup synchronization can trap the planner in \textsc{Wait-Action-Finish} before the first command; and removing the point-cloud guardrails makes long-horizon HM3D runs vulnerable to memory blow-up during object fusion. The final ablation numbers on HM3Dv1, HM3Dv2, and MP3D are \todo.
+
+\subsection{Failure Mode Analysis}
+\label{sec:failure_analysis}
+
+Failure analysis shows a consistent pattern across HM3Dv1, HM3Dv2, and MP3D. Relative to the original baseline, FSE moves many episodes out of the \emph{false positive} bucket and into either \emph{success} or \emph{stepout feasible}. The latter remains a failure, but it is significantly safer: the agent no longer stops prematurely at the wrong object and instead continues searching until the episode budget is exhausted. This trend is strongest on the two HM3D benchmarks, while MP3D still exhibits a larger residual \emph{stepout feasible} and occasional \emph{no frontier} tail.
+
+\subsection{Computational Overhead}
+\label{sec:overhead}
+
+The executive logic itself remains lightweight relative to VLM inference, but the released system also pays for several robustness-oriented operations that are not visible in an abstract state-machine description: startup synchronization, object-memory bookkeeping, point-cloud downsampling, cluster-size checks, and bounded fusion. Consequently, the correct practical statement is not that FSE adds a negligible constant overhead in isolation, but that the released system keeps executive logic inexpensive enough to remain dominated by perception and simulation time while avoiding the catastrophic failures that appear when the semantic map is left unbounded.

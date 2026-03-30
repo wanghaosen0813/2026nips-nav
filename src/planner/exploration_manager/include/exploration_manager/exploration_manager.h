@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 // ROS core
@@ -68,6 +69,13 @@ enum EXPL_RESULT {
 
 class ExplorationManager {
 public:
+  enum PathSearchMode {
+    PATH_MODE_FRONTIER = 0,
+    PATH_MODE_APPROACH = 1,
+    PATH_MODE_FINAL_STOP = 2,
+    PATH_MODE_OBJECT = 3,
+  };
+
   ExplorationManager() = default;
   ~ExplorationManager();  // Explicit destructor declaration for shared_ptr with forward declaration
 
@@ -79,7 +87,13 @@ public:
       vector<SemanticFrontier>& sem_frontiers);
   void calcSemanticFrontierInfo(const vector<SemanticFrontier>& sem_frontiers, double& std_dev,
       double& max_to_mean, double& mean, bool if_print = false);
+  void invalidatePathCache();
+  bool searchPathCached(const Vector2d& start, const Vector2d& goal, int mode, double success_dist,
+      double max_search_time, int safety_mode, Eigen::Vector2d& refined_pos,
+      std::vector<Eigen::Vector2d>& refined_path);
+  const ObjectCluster* getNearestObjectCluster(const Vector2d& pos, int preferred_label) const;
 
+  double semantic_weight_ = 50.0;             ///< Adaptive semantic bonus weight, set by FSM
   shared_ptr<ExplorationData> ed_;            ///< Exploration data container
   shared_ptr<ExplorationParam> ep_;           ///< Exploration parameters
   unique_ptr<Astar2D> path_finder_;           ///< A* path finding algorithm
@@ -132,19 +146,41 @@ private:
 
   ros::ServiceClient tsp_client_;         ///< ROS service client for TSP solver
   unique_ptr<RayCaster2D> ray_caster2d_;  ///< Ray casting for collision checking
-};
 
-inline bool ExplorationManager::searchFrontierPath(const Vector2d& start, const Vector2d& end,
-    Eigen::Vector2d& refined_pos, std::vector<Eigen::Vector2d>& refined_path)
-{
-  path_finder_->reset();
-  if (path_finder_->astarSearch(start, end, 0.25, 0.01) == Astar2D::REACH_END) {
-    refined_pos = end;
-    refined_path = path_finder_->getPath();
-    return true;
-  }
-  return false;
-}
+  struct PathCacheKey {
+    Eigen::Vector2i start_idx = Eigen::Vector2i::Zero();
+    Eigen::Vector2i goal_idx = Eigen::Vector2i::Zero();
+    int mode = 0;
+
+    bool operator==(const PathCacheKey& other) const
+    {
+      return start_idx.x() == other.start_idx.x() && start_idx.y() == other.start_idx.y() &&
+             goal_idx.x() == other.goal_idx.x() && goal_idx.y() == other.goal_idx.y() &&
+             mode == other.mode;
+    }
+  };
+
+  struct PathCacheKeyHash {
+    size_t operator()(const PathCacheKey& key) const
+    {
+      size_t seed = 0;
+      boost::hash_combine(seed, key.start_idx.x());
+      boost::hash_combine(seed, key.start_idx.y());
+      boost::hash_combine(seed, key.goal_idx.x());
+      boost::hash_combine(seed, key.goal_idx.y());
+      boost::hash_combine(seed, key.mode);
+      return seed;
+    }
+  };
+
+  struct CachedPathResult {
+    bool reachable = false;
+    Eigen::Vector2d refined_pos = Eigen::Vector2d::Zero();
+    std::vector<Eigen::Vector2d> path;
+  };
+
+  std::unordered_map<PathCacheKey, CachedPathResult, PathCacheKeyHash> path_cache_;
+};
 
 inline bool ExplorationManager::searchObjectPathExtreme(const Vector3d& start,
     const pcl::shared_ptr<pcl::PointCloud<pcl::PointXYZ>>& object_cloud,

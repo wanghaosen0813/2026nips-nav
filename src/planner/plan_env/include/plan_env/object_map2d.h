@@ -116,6 +116,7 @@ public:
       bool limited_confidence = true, bool extreme = false);
   void getObjects(
       vector<vector<Vector2d>>& clusters, vector<Vector2d>& averages, vector<int>& labels);
+  const ObjectCluster* getNearestCluster(const Vector2d& pos, int preferred_label = -1) const;
   void getObjectBoxes(vector<pair<Vector2d, Vector2d>>& boxes);
   void getObjectBoxes(vector<pair<Vector3d, Vector3d>>& boxes);
   void getObjectBoxes(vector<Vector3d>& bmin, vector<Vector3d>& bmax);

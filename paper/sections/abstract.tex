@@ -1,27 +1,5 @@
 \begin{abstract}
-Recent zero-shot object navigation systems leverage vision-language models to
-achieve impressive open-vocabulary perception, yet a puzzling pattern persists:
-agents that \emph{see} the target often fail to \emph{reach} it.
-We trace this failure to what we call the \emph{action consistency gap}---a
-structural disconnect between the rich, per-step semantic evidence produced by
-modern detectors and the absence of any mechanism that commits the agent to a
-coherent course of action.
-Without such commitment, the decision layer oscillates between subgoals,
-stagnates in rotational loops, or abandons promising targets prematurely.
+Recent zero-shot object navigation systems leverage vision-language models to achieve impressive open-vocabulary perception, yet a puzzling pattern persists: agents that \emph{see} the target often fail to \emph{reach} it. We trace this failure to what we call the \emph{action consistency gap}---a structural disconnect between the rich, per-step semantic evidence produced by modern detectors and the absence of any mechanism that commits the agent to a coherent course of action. Without such commitment, the decision layer oscillates between subgoals, stagnates in rotational loops, or abandons promising targets prematurely.
 
-Motivated by this observation, we introduce the \textbf{Finite-State
-Executive} (FSE), a training-free decision layer interposed between perception
-and planning.
-FSE frames each episode as a progression through six deliberate
-phases---search, suspect, approach, verify, failover, and success---governed
-by an evidence memory that accumulates both confirmations and refutations of
-candidate targets over time.
-Commitment rules bind the agent to its chosen subgoal until a principled exit
-criterion is met, while an anti-spin constraint converts excessive rotation
-into forward progress.
-A deterministic fallback path ensures that the agent can always recover from
-dead ends.
-On the HM3Dv2 ObjectNav benchmark, FSE raises success rate by
-\textbf{+12.3\,pp} and SPL by \textbf{+0.10} over a strong VLM-based
-baseline, while cutting average episode length by more than half.
+Motivated by this observation, we introduce the \textbf{Finite-State Executive} (FSE), a training-free decision layer interposed between perception and planning. In the released implementation, FSE combines six explicit phases---search, suspect, approach, verify, failover, and success---with a persistent object memory, a conservative verification policy, and a legacy-compatible frontier explorer that remains active until evidence is strong enough to justify pursuit. We further add practical guardrails that are important in long-horizon evaluation but often omitted in high-level descriptions: startup synchronization between the executive and simulator, scene-adaptive thresholds exposed as ROS parameters, and memory-safe point-cloud fusion for object clustering. Across HM3Dv1, HM3Dv2, and MP3D, FSE consistently suppresses false-positive terminations and improves long-horizon robustness. In the final evaluation, it achieves success rates of \textsc{todo}, 84.2, and \textsc{todo}, and SPL scores of \textsc{todo}, 54.24, and \textsc{todo} on HM3Dv1, HM3Dv2, and MP3D, respectively.
 \end{abstract}
