@@ -30,9 +30,9 @@
     <arg name="depth_topic_" value="$(arg depth_topic)"/>
 
     <!-- intrinsic params of the depth camera -->
-    <arg name="cx_" value="320"/>
-    <arg name="cy_" value="240"/>
-    <arg name="fx_" value="388.1910413097385"/>
-    <arg name="fy_" value="422.0475153598262"/>
+    <arg name="cx_" value="326.556854"/>
+    <arg name="cy_" value="197.689438"/>
+    <arg name="fx_" value="478.223999"/>
+    <arg name="fy_" value="478.223999"/>
   </include>
 </launch>

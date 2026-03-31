@@ -1,6 +1,14 @@
-from llm.utils.get_sys_prompt import get_similar_answer_prompt
+import os
+
 from openai import OpenAI
-client = OpenAI(api_key="write your api key here", base_url="https://api.deepseek.com")
+
+from llm.utils.get_sys_prompt import get_similar_answer_prompt
+
+
+def _build_client():
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "write your api key here")
+    base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    return OpenAI(api_key=api_key, base_url=base_url)
 
 def deepseek_respond(prompt):
     system_prompts = get_similar_answer_prompt()
@@ -9,6 +17,7 @@ def deepseek_respond(prompt):
         "content": prompt
     }
     history = system_prompts + [msg]
+    client = _build_client()
 
     response = client.chat.completions.create(
         model="deepseek-chat",
