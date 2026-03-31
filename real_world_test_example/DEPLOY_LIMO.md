@@ -33,6 +33,96 @@ ls -lh yolo11n.pt yolov8s-world.pt data/groundingdino_swint_ogc.pth data/mobile_
 
 建议开 6 个终端，按下面顺序执行。
 
+### 1.0 Limo 实机直接运行（可复制）
+
+下面是当前推荐的最短可运行指令，直接按终端复制执行即可。
+
+#### 终端 0（一次性，先编译）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source /home/whs/anaconda3/etc/profile.d/conda.sh
+conda activate apexnav
+catkin_make -DPYTHON_EXECUTABLE=/usr/bin/python3
+```
+
+#### 终端 1（GroundingDINO）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source /home/whs/anaconda3/etc/profile.d/conda.sh
+conda activate apexnav
+python -m vlm.detector.grounding_dino --port 12181
+```
+
+#### 终端 2（BLIP2 ITM）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source /home/whs/anaconda3/etc/profile.d/conda.sh
+conda activate apexnav
+python -m vlm.itm.blip2itm --port 12182
+```
+
+#### 终端 3（MobileSAM）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source /home/whs/anaconda3/etc/profile.d/conda.sh
+conda activate apexnav
+python -m vlm.segmentor.sam --port 12183
+```
+
+#### 终端 4（YOLO11）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source /home/whs/anaconda3/etc/profile.d/conda.sh
+conda activate apexnav
+python -m vlm.detector.yolov7 --port 12184
+```
+
+#### 终端 5（规划器 + FSE 实机模式）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source /home/whs/anaconda3/etc/profile.d/conda.sh
+conda activate apexnav
+source ./devel/setup.bash
+roslaunch exploration_manager exploration_traj.launch use_fse_real_world:=true
+```
+
+#### 终端 6（Limo 桥接，示例目标：chair）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source /home/whs/anaconda3/etc/profile.d/conda.sh
+conda activate apexnav
+source ./devel/setup.bash
+python ./real_world_test_example/real_world_test_limo.py chair
+```
+
+#### 终端 7（可选：RViz 实时可视化）
+
+```bash
+cd /home/whs/wanghaosen/code/navigation-memory
+source ./devel/setup.bash && roslaunch exploration_manager rviz_traj.launch
+```
+
+#### 启动后快速确认（建议执行）
+
+```bash
+rostopic hz /habitat/plan_action
+```
+
+```bash
+rostopic hz /habitat/state
+```
+
+```bash
+rostopic hz /habitat/odom
+```
+
 ### 终端 1：GroundingDINO / YOLO-World 服务
 
 ```bash
@@ -73,7 +163,7 @@ python -m vlm.detector.yolov7 --port 12184
 cd /home/whs/wanghaosen/code/navigation-memory
 conda activate apexnav
 source ./devel/setup.bash
-roslaunch exploration_manager exploration_traj.launch
+roslaunch exploration_manager exploration_traj.launch use_fse_real_world:=true
 ```
 
 当前仓库默认已经写入 ApexNav 实机部署时记录的 Limo 深度相机内参：
@@ -84,6 +174,16 @@ roslaunch exploration_manager exploration_traj.launch
 - `cy = 197.689438`
 
 这组值已经和当前设备实际输出的 `/camera/depth/camera_info` 对齐，可直接作为默认值使用。
+
+当前默认还额外启用了低机位 Limo 的近距离防撞策略：
+
+- FSE 前进步长默认降为 `0.12m`
+- FSE 前进速度默认降为 `0.12m/s`
+- 前向深度急停阈值默认设为 `0.45m`
+- FSE 安全停靠半径默认增大到 `0.55m`
+- 建图障碍高度下限默认降到 `0.10m`，用于纳入椅子腿等低矮结构
+
+这组默认值就是为了避免“靠近椅子后只能看到局部，最后一步撞上去”的问题。
 
 ### 当前设备相机内参备忘
 
@@ -150,6 +250,87 @@ rostopic echo -n 1 /camera/depth/camera_info
 
 ```bash
 rostopic hz /odom
+```
+
+### 2.1 FSE 实机改造必须保留的话题清单（用于保持 RViz 实时可视化）
+
+当你把实机链路改造成 FSE 时，下面这些话题名建议保持不变；如果必须改名，要同步改
+`src/planner/exploration_manager/config/ApexNav_Traj.rviz` 对应订阅项，否则 RViz 会“看不到”。
+
+#### A. RViz 核心状态与传感器话题（必须保留）
+
+- `/habitat/odom`
+- `/habitat/sensor_pose`
+- `/habitat/camera_depth`
+- `/habitat/camera_rgb`
+- `/robot`
+- `/detector/detect_img`
+
+#### B. RViz 地图与点云话题（建议全部保留）
+
+- `/grid_map/occupied`
+- `/grid_map/occupied_inflate`
+- `/grid_map/unknown`
+- `/grid_map/free`
+- `/grid_map/esdf`
+- `/grid_map/value_map`
+- `/grid_map/confidence_map`
+- `/grid_map/depth_cloud`
+- `/grid_map/filtered_depth_cloud`
+- `/grid_map/occupancy_object`
+- `/grid_map/all_object_cloud`
+- `/grid_map/filtered_object_cloud`
+- `/grid_map/over_depth_object_cloud`
+
+#### C. FSE 控制闭环话题（改造时必须保留）
+
+- `/habitat/plan_action`（FSE 输出离散动作）
+- `/habitat/state`（动作执行完成反馈）
+- `/ros/state`
+- `/ros/expl_state`
+- `/ros/expl_result`
+- `/ros/verified_stop`
+
+#### D. 一键检查命令
+
+检查 A + B 话题是否都在：
+
+```bash
+rostopic list | egrep "/habitat/odom|/habitat/sensor_pose|/habitat/camera_depth|/habitat/camera_rgb|/robot|/detector/detect_img|/grid_map/occupied|/grid_map/occupied_inflate|/grid_map/unknown|/grid_map/free|/grid_map/esdf|/grid_map/value_map|/grid_map/confidence_map|/grid_map/depth_cloud|/grid_map/filtered_depth_cloud|/grid_map/occupancy_object|/grid_map/all_object_cloud|/grid_map/filtered_object_cloud|/grid_map/over_depth_object_cloud"
+```
+
+检查 FSE 闭环话题是否都在：
+
+```bash
+rostopic list | egrep "/habitat/plan_action|/habitat/state|/ros/state|/ros/expl_state|/ros/expl_result|/ros/verified_stop"
+```
+
+检查 FSE 动作闭环是否正在刷新（执行时应看到有频率）：
+
+```bash
+rostopic hz /habitat/plan_action
+```
+
+```bash
+rostopic hz /habitat/state
+```
+
+检查关键实时刷新率：
+
+```bash
+rostopic hz /habitat/odom
+```
+
+```bash
+rostopic hz /habitat/camera_depth
+```
+
+```bash
+rostopic hz /grid_map/occupied
+```
+
+```bash
+rostopic hz /detector/detect_img
 ```
 
 ## 3. 如果你的话题名不同
@@ -271,7 +452,7 @@ cd /home/whs/wanghaosen/code/navigation-memory && conda activate apexnav && pyth
 ### 启动规划器
 
 ```bash
-cd /home/whs/wanghaosen/code/navigation-memory && conda activate apexnav && source ./devel/setup.bash && roslaunch exploration_manager exploration_traj.launch
+cd /home/whs/wanghaosen/code/navigation-memory && conda activate apexnav && source ./devel/setup.bash && roslaunch exploration_manager exploration_traj.launch use_fse_real_world:=true
 ```
 
 ### 启动 Limo 桥接并指定目标

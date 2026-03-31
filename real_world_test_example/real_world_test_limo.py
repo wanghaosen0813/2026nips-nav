@@ -3,6 +3,8 @@
 
 import os
 import sys
+import queue
+import threading
 from copy import deepcopy
 
 import cv2
@@ -36,6 +38,19 @@ CLI_TARGET_ALIASES = {
     "plant": "potted plant",
     "sofa": "couch",
 }
+
+
+ACTION_STOP = 0
+ACTION_MOVE_FORWARD = 1
+ACTION_TURN_LEFT = 2
+ACTION_TURN_RIGHT = 3
+ACTION_TURN_DOWN = 4
+ACTION_TURN_UP = 5
+
+HABITAT_STATE_READY = 0
+HABITAT_STATE_ACTION_EXEC = 1
+HABITAT_STATE_ACTION_FINISH = 2
+HABITAT_STATE_EPISODE_FINISH = 3
 
 
 def consume_cli_target_label(argv):
@@ -138,6 +153,7 @@ class RealWorldNodeLimo:
         self.habitat_depth_pub_ = rospy.Publisher("/habitat/camera_depth", Image, queue_size=10)
         self.habitat_odom_pub_ = rospy.Publisher("/habitat/odom", Odometry, queue_size=10)
         self.habitat_pose_pub_ = rospy.Publisher("/habitat/sensor_pose", Odometry, queue_size=10)
+        self.habitat_state_pub_ = rospy.Publisher("/habitat/state", Int32, queue_size=10)
 
         self.sync_all = message_filters.ApproximateTimeSynchronizer(
             [self.rgb_sub_, self.depth_sub_, self.odom_sub_],
@@ -180,6 +196,39 @@ class RealWorldNodeLimo:
         self.auto_label = rospy.get_param("~auto_label", default_auto_label)
         self.auto_trigger_timeout = float(rospy.get_param("~auto_trigger_timeout", 10.0))
         self.auto_trigger_retry_sec = float(rospy.get_param("~auto_trigger_retry_sec", 0.5))
+
+        self.fse_action_rate = float(rospy.get_param("~fse_action_rate", 20.0))
+        self.fse_forward_speed = float(rospy.get_param("~fse_forward_speed", 0.12))
+        self.fse_turn_speed = float(rospy.get_param("~fse_turn_speed", float(np.pi / 3.0)))
+        self.fse_forward_distance = float(rospy.get_param("~fse_forward_distance", 0.12))
+        self.fse_turn_angle = float(rospy.get_param("~fse_turn_angle", float(np.pi / 6.0)))
+        self.fse_action_settle = float(rospy.get_param("~fse_action_settle", 0.08))
+        self.fse_collision_stop_distance = float(
+            rospy.get_param("~fse_collision_stop_distance", 0.45)
+        )
+        self.fse_collision_depth_timeout = float(
+            rospy.get_param("~fse_collision_depth_timeout", 0.6)
+        )
+        self.fse_collision_roi_left = float(rospy.get_param("~fse_collision_roi_left", 0.28))
+        self.fse_collision_roi_right = float(rospy.get_param("~fse_collision_roi_right", 0.72))
+        self.fse_collision_roi_top = float(rospy.get_param("~fse_collision_roi_top", 0.18))
+        self.fse_collision_roi_bottom = float(rospy.get_param("~fse_collision_roi_bottom", 0.72))
+        self.fse_collision_percentile = float(
+            rospy.get_param("~fse_collision_percentile", 12.0)
+        )
+
+        self._fse_cmd_pub = None
+        self._fse_action_queue = queue.Queue(maxsize=32)
+        self._fse_worker_thread = None
+        self._fse_worker_started = False
+        self._fse_worker_lock = threading.Lock()
+        self._latest_depth_lock = threading.Lock()
+        self._latest_depth_meters = None
+        self._latest_depth_stamp = None
+
+        self.plan_action_sub_ = rospy.Subscriber(
+            "/habitat/plan_action", Int32, self.plan_action_callback, queue_size=20
+        )
 
         rospy.Subscriber("/detector/label", String, self.label_callback, queue_size=1)
 
@@ -251,6 +300,13 @@ class RealWorldNodeLimo:
                 depth_in_meters = depth_img.astype(np.float32) / 1000.0
             else:
                 depth_in_meters = depth_img.astype(np.float32)
+
+            safe_depth = depth_in_meters.copy()
+            safe_depth[~np.isfinite(safe_depth)] = np.nan
+            safe_depth[safe_depth <= 0.05] = np.nan
+            with self._latest_depth_lock:
+                self._latest_depth_meters = safe_depth
+                self._latest_depth_stamp = rgb_msg.header.stamp
 
             depth_in_meters = np.clip(depth_in_meters, self.depth_min, self.depth_max)
             depth_range = self.depth_range
@@ -418,6 +474,145 @@ class RealWorldNodeLimo:
                 return
             rate.sleep()
 
+    def publish_habitat_state(self, state):
+        self.habitat_state_pub_.publish(Int32(data=int(state)))
+
+    def _get_forward_obstacle_distance(self):
+        with self._latest_depth_lock:
+            depth = None if self._latest_depth_meters is None else self._latest_depth_meters.copy()
+            stamp = self._latest_depth_stamp
+
+        if depth is None or stamp is None:
+            return None
+
+        if (rospy.Time.now() - stamp).to_sec() > self.fse_collision_depth_timeout:
+            return None
+
+        height, width = depth.shape[:2]
+        left = int(np.clip(width * self.fse_collision_roi_left, 0, width - 1))
+        right = int(np.clip(width * self.fse_collision_roi_right, left + 1, width))
+        top = int(np.clip(height * self.fse_collision_roi_top, 0, height - 1))
+        bottom = int(np.clip(height * self.fse_collision_roi_bottom, top + 1, height))
+
+        roi = depth[top:bottom, left:right]
+        valid = roi[np.isfinite(roi)]
+        if valid.size < 20:
+            return None
+
+        percentile = float(np.clip(self.fse_collision_percentile, 1.0, 50.0))
+        return float(np.percentile(valid, percentile))
+
+    def plan_action_callback(self, msg):
+        action = int(msg.data)
+        if action not in (
+            ACTION_STOP,
+            ACTION_MOVE_FORWARD,
+            ACTION_TURN_LEFT,
+            ACTION_TURN_RIGHT,
+            ACTION_TURN_DOWN,
+            ACTION_TURN_UP,
+        ):
+            rospy.logwarn("[fse] Unknown action id: %s. Treat as STOP.", action)
+            action = ACTION_STOP
+
+        try:
+            self._fse_action_queue.put_nowait(action)
+        except queue.Full:
+            try:
+                _ = self._fse_action_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._fse_action_queue.put_nowait(action)
+            except queue.Full:
+                rospy.logwarn_throttle(2.0, "[fse] Action queue still full, dropping action=%d", action)
+
+    def _start_fse_action_worker(self, cmd_pub):
+        with self._fse_worker_lock:
+            self._fse_cmd_pub = cmd_pub
+            if self._fse_worker_started:
+                return
+            self._fse_worker_started = True
+            self._fse_worker_thread = threading.Thread(
+                target=self._fse_action_worker, name="fse_action_worker", daemon=True
+            )
+            self._fse_worker_thread.start()
+            rospy.loginfo("[fse] Action worker started. Listening on /habitat/plan_action")
+
+    def _fse_action_worker(self):
+        while not rospy.is_shutdown():
+            try:
+                action = self._fse_action_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            if self._fse_cmd_pub is None:
+                rospy.logwarn_throttle(2.0, "[fse] cmd_vel publisher not ready, skip action.")
+                continue
+
+            try:
+                self.publish_habitat_state(HABITAT_STATE_ACTION_EXEC)
+                self._execute_discrete_action(action)
+            except Exception as exc:
+                rospy.logerr("[fse] Action execution failed: %s", exc)
+            finally:
+                self._publish_stop(self._fse_cmd_pub, repeat=2, rate_hz=self.fse_action_rate)
+                if self.fse_action_settle > 1e-3:
+                    rospy.sleep(self.fse_action_settle)
+                self.publish_habitat_state(HABITAT_STATE_ACTION_FINISH)
+
+    def _execute_discrete_action(self, action):
+        if action == ACTION_STOP:
+            return
+
+        duration = 0.0
+        cmd = Twist()
+
+        if action == ACTION_MOVE_FORWARD:
+            speed = max(abs(self.fse_forward_speed), 1e-3)
+            cmd.linear.x = speed
+            duration = abs(self.fse_forward_distance) / speed
+        elif action == ACTION_TURN_LEFT:
+            omega = max(abs(self.fse_turn_speed), 1e-3)
+            cmd.angular.z = omega
+            duration = abs(self.fse_turn_angle) / omega
+        elif action == ACTION_TURN_RIGHT:
+            omega = max(abs(self.fse_turn_speed), 1e-3)
+            cmd.angular.z = -omega
+            duration = abs(self.fse_turn_angle) / omega
+        elif action in (ACTION_TURN_DOWN, ACTION_TURN_UP):
+            rospy.loginfo_throttle(
+                5.0,
+                "[fse] Received camera pitch action (%d). Limo has fixed camera, using no-op.",
+                action,
+            )
+            return
+        else:
+            rospy.logwarn("[fse] Unsupported action id=%d, skip.", action)
+            return
+
+        duration = max(duration, 0.0)
+        if duration <= 1e-3:
+            return
+
+        deadline = rospy.Time.now() + rospy.Duration.from_sec(duration)
+        rate = rospy.Rate(max(self.fse_action_rate, 1.0))
+        while not rospy.is_shutdown() and rospy.Time.now() < deadline:
+            if action == ACTION_MOVE_FORWARD:
+                obstacle_distance = self._get_forward_obstacle_distance()
+                if (
+                    obstacle_distance is not None
+                    and obstacle_distance <= self.fse_collision_stop_distance
+                ):
+                    rospy.logwarn(
+                        "[fse] Forward action stopped early by depth safety: %.2fm <= %.2fm",
+                        obstacle_distance,
+                        self.fse_collision_stop_distance,
+                    )
+                    break
+            self._fse_cmd_pub.publish(cmd)
+            rate.sleep()
+
     def auto_start(self):
         if not self.auto_start_enabled:
             rospy.loginfo("Auto start disabled. Waiting for external /move_base_simple/goal trigger.")
@@ -461,6 +656,7 @@ class RealWorldNodeLimo:
     def run(self):
         rospy.loginfo("RealWorldNodeLimo running on physical robot...")
         cmd_pub = rospy.Publisher(self.cmd_vel_topic, Twist, queue_size=10)
+        self._start_fse_action_worker(cmd_pub)
 
         if self.initial_spin_enabled and self.initial_spin_omega > 1e-6:
             rospy.loginfo(
@@ -521,6 +717,7 @@ class RealWorldNodeLimo:
             self.label_pub_.publish(String(data=self.auto_label))
             rospy.loginfo("[auto-start] Published label after initialization: %s", self.auto_label)
 
+        self.publish_habitat_state(HABITAT_STATE_READY)
         self.auto_start()
         rospy.spin()
 

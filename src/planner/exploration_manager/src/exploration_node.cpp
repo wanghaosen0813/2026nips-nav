@@ -17,15 +17,27 @@ int main(int argc, char** argv)
   // Check if real-world mode
   bool is_real_world = false;
   nh.param("is_real_world", is_real_world, false);
+  bool use_fse_real_world = false;
+  nh.param("use_fse_real_world", use_fse_real_world, false);
 
   if (is_real_world) {
-    ROS_INFO("========================================");
-    ROS_INFO("  Starting in REAL WORLD mode");
-    ROS_INFO("========================================");
-    ExplorationFSMReal expl_fsm;
-    expl_fsm.init(nh);
-    ros::Duration(1.0).sleep();
-    ros::spin();
+    if (use_fse_real_world) {
+      ROS_INFO("========================================");
+      ROS_INFO("  Starting in REAL WORLD FSE mode");
+      ROS_INFO("========================================");
+      ExplorationFSM expl_fsm;
+      expl_fsm.init(nh);
+      ros::Duration(1.0).sleep();
+      ros::spin();
+    } else {
+      ROS_INFO("========================================");
+      ROS_INFO("  Starting in REAL WORLD TRAJ mode");
+      ROS_INFO("========================================");
+      ExplorationFSMReal expl_fsm;
+      expl_fsm.init(nh);
+      ros::Duration(1.0).sleep();
+      ros::spin();
+    }
   }
   else {
     ROS_INFO("========================================");
