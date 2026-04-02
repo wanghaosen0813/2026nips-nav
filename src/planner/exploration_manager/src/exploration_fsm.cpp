@@ -176,41 +176,25 @@ void ExplorationFSM::FSMCallback(const ros::TimerEvent& e)
     }
 
     case ROS_STATE::PLAN_ACTION: {
-      // Initial action sequence: perform orientation calibration turns
-      if (fd_->init_action_count_ < 1 + 12 + 1 + 12) {
-        if (fd_->init_action_count_ < 1)
-          fd_->newest_action_ = ACTION::TURN_DOWN;
-        else if (fd_->init_action_count_ < 1 + 12)
-          fd_->newest_action_ = ACTION::TURN_LEFT;
-        else if (fd_->init_action_count_ < 1 + 12 + 1)
-          fd_->newest_action_ = ACTION::TURN_UP;
-        else
-          fd_->newest_action_ = ACTION::TURN_LEFT;
-        ROS_WARN("Init Mode Process -----> (%d/26)", fd_->init_action_count_);
-        fd_->init_action_count_++;
+      // In real-world Limo deployment, the bridge node already performs the startup
+      // spin. Skip the legacy init-action sequence here and plan immediately.
+      fd_->start_pt_ = fd_->odom_pos_;
+      fd_->start_yaw_(0) = fd_->odom_yaw_;
+
+      auto t1 = ros::Time::now();
+      fd_->final_result_ = callActionPlanner();
+      double call_action_planner_time = (ros::Time::now() - t1).toSec();
+      ROS_INFO_THROTTLE(
+          10.0, "[Calculating Time] Planning process time = %.3f s", call_action_planner_time);
+
+      std_msgs::Int32 expl_state_msg;
+      expl_state_msg.data = fd_->final_result_;
+      expl_state_pub_.publish(expl_state_msg);
+      if (fd_->final_result_ == FINAL_RESULT::EXPLORE ||
+          fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT)
         transitState(ROS_STATE::PUB_ACTION, "FSM");
-        updateFrontierAndObject();
-      }
-      else {
-        // Main planning phase: determine robot pose and call action planner
-        fd_->start_pt_ = fd_->odom_pos_;
-        fd_->start_yaw_(0) = fd_->odom_yaw_;
-
-        auto t1 = ros::Time::now();
-        fd_->final_result_ = callActionPlanner();
-        double call_action_planner_time = (ros::Time::now() - t1).toSec();
-        ROS_INFO_THROTTLE(
-            10.0, "[Calculating Time] Planning process time = %.3f s", call_action_planner_time);
-
-        std_msgs::Int32 expl_state_msg;
-        expl_state_msg.data = fd_->final_result_;
-        expl_state_pub_.publish(expl_state_msg);
-        if (fd_->final_result_ == FINAL_RESULT::EXPLORE ||
-            fd_->final_result_ == FINAL_RESULT::SEARCH_OBJECT)
-          transitState(ROS_STATE::PUB_ACTION, "FSM");
-        else
-          transitState(ROS_STATE::FINISH, "FSM");
-      }
+      else
+        transitState(ROS_STATE::FINISH, "FSM");
       visualize();
       break;
     }
