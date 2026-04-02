@@ -2266,6 +2266,54 @@ int ExplorationFSM::executeVerifyState(
     return kVerifySequence[seq_idx];
   }
 
+  // ========================================================================
+  // 新增路径 0：强历史证据 + 轻量近距离确认（针对低机位相机优化）
+  //
+  // 设计思路：
+  // 1. 远距离（1.0-0.8m）累积高质量证据时，相机视野好，检测稳定
+  // 2. 近距离（<0.5m）低机位相机视野退化，检测不稳定
+  // 3. 因此：信任远距离证据 + 近距离轻量确认，而不是过度依赖近距离
+  //
+  // 这条路径优先于原有的 3 条严格路径执行，如果不满足则回退到原路径
+  // ========================================================================
+
+  // 1. 判断是否有强历史证据（远距离累积的高质量观测）
+  bool strong_historical_evidence =
+      candidate->target_observation_count >= 4 &&           // 历史观测次数 >= 4
+      candidate->confidence >= 0.50 &&                      // 历史置信度 >= 0.50
+      candidate->consistency_score >= 0.30 &&               // 观测一致性 >= 0.30
+      candidate->itm_score_ema >= 0.10;                     // ITM 历史均值 >= 0.10
+
+  // 2. 判断近距离是否有轻量确认（降低要求，适应低机位感知退化）
+  bool light_verify_confirm =
+      verify_best_distance_ <= 0.50 &&                      // 已经靠近到 0.5m 以内
+      verify_target_hits_ >= 1 &&                           // 近距离至少看到 1 次（原要求 2 次）
+      verify_itm_avg >= 0.08;                               // ITM 放宽到 0.08（原要求 0.12-0.28）
+
+  // 3. 如果两个条件都满足，直接成功
+  if (strong_historical_evidence && light_verify_confirm) {
+    verify_detection_confirmed_ = true;
+    candidate->consecutive_failures = 0;
+    candidate->recent_confirmation_count = std::max(candidate->recent_confirmation_count, 2);
+    recordDetectionResult(true);
+    final_res = FINAL_RESULT::REACH_OBJECT;
+    transitionExecutiveState(ExecutiveState::SUCCESS,
+        "VERIFY adaptive low-camera: strong historical + light confirm");
+
+    ROS_WARN("[VERIFY] Adaptive low-camera SUCCESS: "
+             "hist_obs=%d conf=%.2f consistency=%.2f itm_ema=%.3f | "
+             "verify_hits=%d verify_itm_avg=%.3f dist=%.2f",
+        candidate->target_observation_count, candidate->confidence,
+        candidate->consistency_score, candidate->itm_score_ema,
+        verify_target_hits_, verify_itm_avg, verify_best_distance_);
+
+    return ACTION::STOP;
+  }
+
+  // ========================================================================
+  // 如果新路径不满足，继续执行原有的 3 条严格路径（保持向后兼容）
+  // ========================================================================
+
   const bool conservative_target = isConservativeTarget(current_target_label_);
   const bool recovery_priority_target = isRecoveryPriorityTarget(current_target_label_);
   const int confirm_hits_gate = 2;
