@@ -2278,17 +2278,17 @@ int ExplorationFSM::executeVerifyState(
   // ========================================================================
 
   // 1. 判断是否有强历史证据（远距离累积的高质量观测）
+  // 【极度放宽】针对低机位相机近距离感知严重退化
   bool strong_historical_evidence =
-      candidate->target_observation_count >= 4 &&           // 历史观测次数 >= 4
-      candidate->confidence >= 0.50 &&                      // 历史置信度 >= 0.50
-      candidate->consistency_score >= 0.30 &&               // 观测一致性 >= 0.30
-      candidate->itm_score_ema >= 0.10;                     // ITM 历史均值 >= 0.10
+      candidate->target_observation_count >= 3 &&           // 历史观测次数 >= 3（放宽：4→3）
+      candidate->confidence >= 0.35 &&                      // 历史置信度 >= 0.35（放宽：0.50→0.35）
+      candidate->consistency_score >= 0.20 &&               // 观测一致性 >= 0.20（放宽：0.30→0.20）
+      candidate->itm_score_ema >= 0.05;                     // ITM 历史均值 >= 0.05（放宽：0.10→0.05）
 
-  // 2. 判断近距离是否有轻量确认（降低要求，适应低机位感知退化）
+  // 2. 判断近距离是否达到（只看距离，不看其他条件）
+  // 【极度简化】只要历史证据强 + 距离达到，就直接停止
   bool light_verify_confirm =
-      verify_best_distance_ <= 0.50 &&                      // 已经靠近到 0.5m 以内
-      verify_target_hits_ >= 1 &&                           // 近距离至少看到 1 次（原要求 2 次）
-      verify_itm_avg >= 0.08;                               // ITM 放宽到 0.08（原要求 0.12-0.28）
+      verify_best_distance_ <= 0.50;                        // 只要靠近到 0.5m 以内即可
 
   // 3. 如果两个条件都满足，直接成功
   if (strong_historical_evidence && light_verify_confirm) {
