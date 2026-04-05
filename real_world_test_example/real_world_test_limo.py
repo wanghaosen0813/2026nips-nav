@@ -167,7 +167,12 @@ class RealWorldNodeLimo:
         self.latest_orientation = None
         rospy.Subscriber(self.odom_topic, Odometry, self.odom_callback, queue_size=10)
 
-        self.processing_sync = False
+        # 异步处理队列和线程
+        self.processing_queue = queue.Queue(maxsize=5)
+        self.processing_thread = threading.Thread(target=self._processing_worker)
+        self.processing_thread.daemon = True
+        self.processing_thread.start()
+        self.processing_sync = False  # 保留用于兼容性
 
         llm_cfg = self.config.llm
         self.llm_answer_path = llm_cfg.llm_answer_path
@@ -200,7 +205,7 @@ class RealWorldNodeLimo:
         self.fse_action_rate = float(rospy.get_param("~fse_action_rate", 20.0))
         self.fse_forward_speed = float(rospy.get_param("~fse_forward_speed", 0.12))
         self.fse_turn_speed = float(rospy.get_param("~fse_turn_speed", float(np.pi / 3.0)))
-        self.fse_forward_distance = float(rospy.get_param("~fse_forward_distance", 0.12))
+        self.fse_forward_distance = float(rospy.get_param("~fse_forward_distance", 0.15))
         self.fse_turn_angle = float(rospy.get_param("~fse_turn_angle", float(np.pi / 6.0)))
         self.fse_action_settle = float(rospy.get_param("~fse_action_settle", 0.08))
         self.fse_collision_stop_distance = float(
@@ -266,8 +271,34 @@ class RealWorldNodeLimo:
         return self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="passthrough")
 
     def sync_callback(self, rgb_msg, depth_msg, odom_msg):
-        if self.processing_sync:
+        """接收同步的传感器数据，放入队列异步处理"""
+        # 降采样：只处理 1/3 的帧（提升建图密度）
+        self.frame_counter = getattr(self, 'frame_counter', 0) + 1
+        if self.frame_counter % 3 != 0:
             return
+
+        try:
+            # 非阻塞入队
+            self.processing_queue.put_nowait((rgb_msg, depth_msg, odom_msg))
+        except queue.Full:
+            rospy.logwarn_throttle(1.0, "[ASYNC] Processing queue full, dropping frame at yaw=%.1f°",
+                                   np.degrees(self.latest_yaw) if self.latest_yaw else 0)
+
+    def _processing_worker(self):
+        """独立线程：从队列中取出数据并处理"""
+        rospy.loginfo("[ASYNC] Processing worker thread started")
+        while not rospy.is_shutdown():
+            try:
+                # 阻塞等待，超时1秒
+                rgb_msg, depth_msg, odom_msg = self.processing_queue.get(timeout=1.0)
+                self._process_frame(rgb_msg, depth_msg, odom_msg)
+            except queue.Empty:
+                continue
+            except Exception as e:
+                rospy.logerr("[ASYNC] Worker thread error: %s", e)
+
+    def _process_frame(self, rgb_msg, depth_msg, odom_msg):
+        """处理单帧数据（原 sync_callback 的处理逻辑）"""
         self.processing_sync = True
         try:
             rgb_cv = self._decode_rgb(rgb_msg)
@@ -689,8 +720,8 @@ class RealWorldNodeLimo:
                 if using_odom_feedback:
                     current_yaw = self.latest_yaw
                     if current_yaw is not None:
-                        dyaw = abs(self._angle_diff(current_yaw, last_yaw))
-                        accumulated += dyaw
+                        dyaw = self._angle_diff(current_yaw, last_yaw)
+                        accumulated += abs(dyaw)
                         last_yaw = current_yaw
                     if accumulated >= target_angle:
                         break

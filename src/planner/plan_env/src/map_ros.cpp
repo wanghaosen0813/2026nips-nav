@@ -108,7 +108,7 @@ void MapROS::init()
 
   sync_image_pose_.reset(new message_filters::Synchronizer<MapROS::SyncPolicyImagePose>(
       MapROS::SyncPolicyImagePose(20), *depth_sub_, *pose_sub_));
-  sync_image_pose_->setMaxIntervalDuration(ros::Duration(0.01));  // Set maximum temporal offset
+  sync_image_pose_->setMaxIntervalDuration(ros::Duration(0.3));  // Increased from 0.01s to 0.3s to handle ±π boundary delays
   sync_image_pose_->registerCallback(boost::bind(&MapROS::depthPoseCallback, this, _1, _2));
 
   // Initialize object tracking variables

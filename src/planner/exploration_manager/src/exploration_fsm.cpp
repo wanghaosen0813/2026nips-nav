@@ -547,7 +547,8 @@ void ExplorationFSM::transitionExecutiveState(ExecutiveState new_state, const st
           (new_state == ExecutiveState::APPROACH || new_state == ExecutiveState::SEARCH);
       break;
     case ExecutiveState::APPROACH:
-      valid_transition = (new_state == ExecutiveState::VERIFY || new_state == ExecutiveState::FAILOVER);
+      valid_transition = (new_state == ExecutiveState::VERIFY || new_state == ExecutiveState::FAILOVER ||
+                          new_state == ExecutiveState::SUCCESS);
       break;
     case ExecutiveState::VERIFY:
       valid_transition = (new_state == ExecutiveState::APPROACH ||
@@ -2148,6 +2149,18 @@ int ExplorationFSM::executeApproachState(
     transitionExecutiveState(ExecutiveState::FAILOVER, "APPROACH nonprogress");
     return executeFailoverState(now, current_pos, current_yaw, final_res);
   }
+
+  // 【新增】直接转换到SUCCESS的条件（针对低机位相机）
+  if (dist_to_cand <= 1.00 && candidate->target_observation_count >= 10) {
+    verify_detection_confirmed_ = true;
+    candidate->consecutive_failures = 0;
+    candidate->recent_confirmation_count = std::max(candidate->recent_confirmation_count, 2);
+    recordDetectionResult(true);
+    final_res = FINAL_RESULT::REACH_OBJECT;
+    transitionExecutiveState(ExecutiveState::SUCCESS, "APPROACH direct success for low-camera");
+    return ACTION::STOP;
+  }
+
   if (dist_to_cand < verify_trigger_radius) {
     transitionExecutiveState(ExecutiveState::VERIFY, "APPROACH close to candidate");
     return executeVerifyState(now, current_pos, current_yaw, final_res);
@@ -2256,9 +2269,12 @@ int ExplorationFSM::executeVerifyState(
         candidate->consistency_score, verify_turn_count_);
   }
 
+  // 【修改】移除 MOVE_FORWARD，只执行转向动作
+  // 原因：MOVE_FORWARD 导致机器人远离目标，距离从 0.96m 增加到 1.14m
+  // 新策略：只依赖历史证据和距离条件，当 dist <= 0.80m 时直接停止
   static const int kVerifySequence[] = { ACTION::TURN_LEFT, ACTION::TURN_LEFT, ACTION::TURN_RIGHT,
-    ACTION::TURN_RIGHT, ACTION::TURN_DOWN, ACTION::TURN_UP, ACTION::MOVE_FORWARD,
-    ACTION::MOVE_FORWARD, ACTION::TURN_LEFT, ACTION::TURN_RIGHT };
+    ACTION::TURN_RIGHT, ACTION::TURN_DOWN, ACTION::TURN_UP, ACTION::TURN_LEFT,
+    ACTION::TURN_RIGHT };
   static constexpr int kVerifySequenceSize = sizeof(kVerifySequence) / sizeof(kVerifySequence[0]);
   if (verify_turn_count_ < adaptive_params_.verify_turn_limit) {
     const int seq_idx = std::min(verify_turn_count_, kVerifySequenceSize - 1);
@@ -2288,7 +2304,7 @@ int ExplorationFSM::executeVerifyState(
   // 2. 判断近距离是否达到（只看距离，不看其他条件）
   // 【极度简化】只要历史证据强 + 距离达到，就直接停止
   bool light_verify_confirm =
-      verify_best_distance_ <= 0.50;                        // 只要靠近到 0.5m 以内即可
+      verify_best_distance_ <= 1.00;                        // 只要靠近到 1.0m 以内即可
 
   // 3. 如果两个条件都满足，直接成功
   if (strong_historical_evidence && light_verify_confirm) {

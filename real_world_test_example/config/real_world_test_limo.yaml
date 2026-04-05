@@ -18,7 +18,7 @@ llm:
     ollama: "qwen3:8b"
 
 habitat_sensor:
-  camera_min_depth: 0.0
+  camera_min_depth: 0.3
   camera_max_depth: 3.0
   camera_height: 0.16
   hfov: 67.5
@@ -32,8 +32,8 @@ habitat:
         sim_sensors:
           depth_sensor:
             position: [0.0, 0.88, 0.0]
-            min_depth: 0.0
-            max_depth: 5.0
+            min_depth: 0.3
+            max_depth: 3.0
             hfov: 67.5
             height: 400
             width: 640
